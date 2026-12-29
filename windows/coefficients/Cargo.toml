@@ -1,0 +1,12 @@
+[package]
+name = "omadsp-w1-coefficients"
+version = "0.1.0"
+edition = "2024"
+rust-version = "1.85"
+publish = false
+
+[workspace]
+resolver = "3"
+
+[dependencies]
+omadsp-core = { path = "../../crates/omadsp-core" }

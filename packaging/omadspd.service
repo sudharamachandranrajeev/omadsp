@@ -1,0 +1,13 @@
+# Managed by omadsp — do not edit
+[Unit]
+Description=OmaDSP audio processor
+After=pipewire.service wireplumber.service
+
+[Service]
+Type=exec
+ExecStart=/usr/bin/omadspd
+Restart=on-failure
+RestartSec=3s
+
+[Install]
+WantedBy=default.target

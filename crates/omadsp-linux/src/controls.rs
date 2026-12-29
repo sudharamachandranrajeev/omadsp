@@ -13,8 +13,8 @@
 
 use std::collections::BTreeMap;
 
-use crate::dsp_math::{SHELF_Q, db_to_lin};
-use crate::model::{EqMode, FilterKind, ParamBand, Preset};
+use omadsp_core::dsp_math::{SHELF_Q, db_to_lin};
+use omadsp_core::model::{EqMode, FilterKind, ParamBand, Preset};
 
 pub const PRE: &str = "pre";
 pub const EQ: &str = "eq";
@@ -78,7 +78,16 @@ fn param_band(b: &ParamBand, side: char) -> Band {
     }
 }
 
-/// Every control omadsp manages, for `p`.
+/// Controls for the running host, including the optional packaged stage.
+pub fn host_controls(p: &Preset) -> Controls {
+    let mut c = controls(p);
+    if crate::effects::available() {
+        c.extend(crate::effects::ports(p));
+    }
+    c
+}
+
+/// The original three-stage graph, also used when the optional module is absent.
 pub fn controls(p: &Preset) -> Controls {
     let mut c = Controls::new();
     for side in ['l', 'r'] {
@@ -208,13 +217,13 @@ pub fn diff(old: &Controls, new: &Controls) -> Controls {
 
 /// Linear gain for the capture node's `volume`: the preamp including auto headroom.
 pub fn preamp_volume(p: &Preset, fs: f64) -> f32 {
-    db_to_lin(crate::dsp_math::preamp_db(p, fs).0) as f32
+    db_to_lin(omadsp_core::dsp_math::preamp_db(p, fs).0) as f32
 }
 
 #[cfg(test)]
 mod tests {
     use super::*;
-    use crate::model::{Channel, builtin_presets};
+    use omadsp_core::model::{Channel, builtin_presets};
 
     #[test]
     fn flat_switches_every_band_off() {

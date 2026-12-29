@@ -1,10 +1,10 @@
 //! Graph generator golden files (`tests/golden/*.conf` at the repo root).
-//! `UPDATE_GOLDEN=1 cargo test -p omadsp-core --test golden` rewrites them; review the diff.
+//! `UPDATE_GOLDEN=1 cargo test -p omadsp-linux --test golden` rewrites them; review the diff.
 
 use std::path::PathBuf;
 
-use omadsp_core::graph::{Options, host_conf};
 use omadsp_core::model::{Channel, EqMode, FilterKind, ParamBand, Preset, builtin_presets};
+use omadsp_linux::graph::{Options, host_conf};
 
 fn golden(name: &str, text: &str) {
     let path = PathBuf::from(env!("CARGO_MANIFEST_DIR")).join("../../tests/golden").join(name);

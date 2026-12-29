@@ -30,11 +30,11 @@ use pw::spa::support::system::IoFlags;
 use pw::types::ObjectType;
 use tracing::{debug, info, warn};
 
-use omadsp_core::controls::{self, Controls};
 use omadsp_core::dsp_math;
-use omadsp_core::graph;
 use omadsp_core::model::Preset;
 use omadsp_core::protocol::{DeviceInfo, Engine as EngineState};
+use omadsp_linux::controls::{self, Controls};
+use omadsp_linux::graph;
 
 use crate::apply::{Action, Applier, Line, Target, Timing};
 use crate::device;
@@ -63,36 +63,7 @@ pub struct Options {
     pub runtime_dir: PathBuf,
 }
 
-/// What the user wants; the engine makes the filter follow it.
-#[derive(Clone, Debug, Default, PartialEq)]
-pub struct Desired {
-    pub enabled: bool,
-    pub ab: bool,
-    pub preset: Preset,
-}
-
-#[derive(Clone, Debug, PartialEq)]
-pub struct Status {
-    pub engine: EngineState,
-    pub error: Option<String>,
-    pub device: Option<DeviceInfo>,
-    /// The preamp (dB), auto headroom included.
-    pub preamp_db: f64,
-    /// The auto-headroom part of it.
-    pub headroom_db: f64,
-    /// Graph rate the curve and headroom are computed for.
-    pub rate: u32,
-    /// The overload LED (always off while not metering).
-    pub overload: bool,
-}
-
-/// One meter window, for drivers that show levels.
-#[derive(Clone, Debug, PartialEq)]
-pub struct MeterReading {
-    /// Post-chain sample peak per channel (dBFS).
-    pub peak_db: [f64; 2],
-    pub overload: bool,
-}
+pub use omadsp_audio::{Desired, MeterReading, Route, Status};
 
 #[derive(Clone, Debug, PartialEq)]
 pub enum NodeStatus {
@@ -251,7 +222,7 @@ fn arm(t: &TimerSource<'_>, after: Option<Duration>) {
 /// Called after every status change.
 pub type Observer = Box<dyn FnMut(&Status)>;
 /// Called for every meter window.
-pub type MeterObserver = Box<dyn FnMut(&MeterReading)>;
+pub use omadsp_audio::MeterObserver;
 
 pub struct Core {
     // Drop order matters: everything holding proxies goes before `conn`.
@@ -278,6 +249,7 @@ pub struct Core {
     configured_prev: Option<(Option<String>, String)>,
     picker_reverts: u32,
     device: Option<DeviceInfo>,
+    route: Route,
     reconnect_delay: Duration,
     shutdown: Option<Instant>,
     status: Status,
@@ -371,12 +343,14 @@ impl Engine {
                 configured_prev: None,
                 picker_reverts: 0,
                 device: None,
+                route: Route::Unknown,
                 reconnect_delay: RECONNECT_MIN,
                 shutdown: None,
                 status: Status {
                     engine: EngineState::NoServer,
                     error: None,
                     device: None,
+                    route: Route::Unknown,
                     preamp_db: 0.0,
                     headroom_db: 0.0,
                     rate,
@@ -409,6 +383,37 @@ impl Engine {
     /// Runs the main loop until shutdown.
     pub fn run(&self) {
         self.ml.run();
+    }
+}
+
+impl omadsp_audio::Backend for Core {
+    fn features(&self) -> &'static [omadsp_audio::Feature] {
+        use omadsp_audio::Feature::*;
+        &[GraphicEq, ParametricEq, Preamp, AutoHeadroom, Tone, Limiter, Bypass, PeakMeter]
+    }
+    fn status(&self) -> &Status {
+        Core::status(self)
+    }
+    fn desired(&self) -> &Desired {
+        Core::desired(self)
+    }
+    fn set_preset(&mut self, preset: Preset, smooth: bool) {
+        Core::set_preset(self, preset, smooth);
+    }
+    fn set_ab(&mut self, bypass: bool) {
+        Core::set_ab(self, bypass);
+    }
+    fn set_enabled(&mut self, enabled: bool) {
+        Core::set_enabled(self, enabled);
+    }
+    fn set_metering(&mut self, on: bool) {
+        Core::set_metering(self, on);
+    }
+    fn set_meter_observer(&mut self, observer: omadsp_audio::MeterObserver) {
+        self.meter_observer = Some(observer);
+    }
+    fn retry(&mut self) {
+        Core::retry(self);
     }
 }
 
@@ -488,7 +493,7 @@ impl Core {
         let t = Target {
             enabled,
             ab: enabled && d.ab,
-            controls: controls::controls(&d.preset),
+            controls: controls::host_controls(&d.preset),
             preamp: dsp_math::db_to_lin(self.preamp.0) as f32,
         };
         self.applier.set_target(t, smooth);
@@ -613,6 +618,7 @@ impl Core {
             engine,
             error: self.failure.clone(),
             device: self.device.clone(),
+            route: self.route,
             preamp_db: self.preamp.0,
             headroom_db: self.preamp.1,
             rate: self.rate,
@@ -681,6 +687,7 @@ impl Core {
             self.graveyard.push(Box::new(c));
         }
         self.device = None;
+        self.route = Route::Unknown;
         if self.shutdown.is_none() {
             self.reconnect_delay = RECONNECT_MIN;
             arm(&self.timers.reconnect, Some(self.reconnect_delay));
@@ -750,7 +757,12 @@ impl Core {
             }
             _ => None,
         };
-        self.device = device::active_device(&gl, playback, self.default_sink.as_deref());
+        (self.device, self.route) = device::output_route(
+            &gl,
+            playback,
+            self.default_sink.as_deref(),
+            &format!("{}_meter", self.opts.graph.name),
+        );
         drop(gl);
         self.reconcile_tap();
     }
@@ -989,7 +1001,7 @@ impl Core {
         let w = self.weak.clone();
         let watch = self.ml.loop_().add_io(proc.pidfd(), IoFlags::IN, move |_| post(&w, Ev::HostExited));
         info!("filter host started (pid {})", proc.pid());
-        let controls = controls::controls(&self.desired.preset);
+        let controls = controls::host_controls(&self.desired.preset);
         self.host = HostState::Starting(HostRun { _watch: watch, proc, controls });
         arm(&self.timers.host, Some(SPAWN_TIMEOUT));
     }

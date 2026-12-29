@@ -7,6 +7,8 @@ rust-version.workspace = true
 publish.workspace = true
 
 [dependencies]
+omadsp-linux.workspace = true
+omadsp-audio.workspace = true
 omadsp-core.workspace = true
 serde.workspace = true
 serde_json.workspace = true

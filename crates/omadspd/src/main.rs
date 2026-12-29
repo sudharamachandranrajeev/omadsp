@@ -10,7 +10,7 @@ use std::path::PathBuf;
 use std::rc::Rc;
 
 use anyhow::{Context, Result, bail};
-use omadsp_core::graph;
+use omadsp_linux::graph;
 use omadspd::engine::{Engine, Options};
 use omadspd::ipc::Server;
 use omadspd::session::Session;

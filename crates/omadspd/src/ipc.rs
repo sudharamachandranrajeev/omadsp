@@ -14,7 +14,7 @@
 
 use std::cell::RefCell;
 use std::io::{self, ErrorKind, Read, Write};
-use std::os::unix::fs::{DirBuilderExt, PermissionsExt};
+use std::os::unix::fs::{DirBuilderExt, FileTypeExt, MetadataExt, PermissionsExt};
 use std::os::unix::net::{UnixListener, UnixStream};
 use std::path::{Path, PathBuf};
 use std::rc::{Rc, Weak};
@@ -27,14 +27,15 @@ use serde_json::{Value, json};
 use tracing::{debug, info, warn};
 
 use omadsp_core::dsp_math;
-use omadsp_core::managed_file;
 use omadsp_core::model::Preset;
 use omadsp_core::protocol::{
     self, Command, DeviceInfo, ErrorBody, ErrorCode, Event, MeterLevel, Request, Response, Snapshot, event,
 };
+use omadsp_linux::managed_file;
 
-use crate::engine::{Core, Desired, Engine, MeterReading, Status};
+use crate::engine::{Engine, MeterReading, Status};
 use crate::session::Session;
+use omadsp_audio::{Backend, Route};
 
 /// Longest request line.
 pub const LINE_MAX: usize = 64 * 1024;
@@ -99,9 +100,11 @@ pub struct Server {
     clients: Vec<Client>,
     next_id: u64,
     session: Session,
+    effects_available: bool,
     status: Status,
     sent: Sent,
     socket: PathBuf,
+    bound: (u64, u64),
     _listener: Option<IoSource<'static, UnixListener>>,
     tick: TimerSource<'static>,
     save: TimerSource<'static>,
@@ -145,20 +148,6 @@ fn r2(v: &[f64]) -> Vec<f64> {
     v.iter().map(|x| (x * 100.0).round() / 100.0).collect()
 }
 
-/// Makes the engine follow `d`, calling only the setters whose value changed.
-fn follow(c: &mut Core, d: Desired, smooth: bool) {
-    let cur = c.desired().clone();
-    if cur.preset != d.preset {
-        c.set_preset(d.preset, smooth);
-    }
-    if cur.ab != d.ab {
-        c.set_ab(d.ab);
-    }
-    if cur.enabled != d.enabled {
-        c.set_enabled(d.enabled);
-    }
-}
-
 impl Server {
     /// Binds the socket and wires the server into the engine's loop and status observer.
     pub fn start(engine: &Rc<Engine>, session: Session, runtime_dir: &Path) -> Result<Rc<RefCell<Server>>> {
@@ -166,6 +155,8 @@ impl Server {
         let listener = UnixListener::bind(&socket).with_context(|| format!("binding {}", socket.display()))?;
         std::fs::set_permissions(&socket, std::fs::Permissions::from_mode(0o600))?;
         listener.set_nonblocking(true)?;
+        let meta = socket.symlink_metadata()?;
+        let bound = (meta.dev(), meta.ino());
         let ml = engine.main_loop();
         let status = engine.with(|c| c.status().clone());
         let server = Rc::new_cyclic(|w: &Weak<RefCell<Server>>| {
@@ -173,7 +164,19 @@ impl Server {
                 let (w, eng) = (w.clone(), Rc::downgrade(engine));
                 ml.loop_().add_timer(move |_| {
                     if let (Some(s), Some(e)) = (w.upgrade(), eng.upgrade()) {
-                        s.borrow_mut().on_tick();
+                        let released = s.borrow_mut().on_tick();
+                        if released {
+                            e.with(|c| c.set_ab(false));
+                            s.borrow_mut().publish();
+                        }
+                        let changed = s.borrow_mut().session.apply_pending_profile();
+                        if changed {
+                            let desired = s.borrow().session.desired();
+                            e.with(|c| c.apply_desired(desired, true));
+                            let mut server = s.borrow_mut();
+                            server.publish();
+                            server.schedule_save();
+                        }
                         Server::sync_metering(&s, &e);
                     }
                 })
@@ -192,9 +195,11 @@ impl Server {
                 clients: Vec::new(),
                 next_id: 1,
                 session,
+                effects_available: omadsp_linux::effects::available(),
                 status,
                 sent: Sent::default(),
                 socket: socket.clone(),
+                bound,
                 _listener: None,
                 tick,
                 save,
@@ -289,7 +294,13 @@ impl Server {
                         c.closed = true;
                         break;
                     }
-                    Ok(n) => c.inbuf.extend_from_slice(&buf[..n]),
+                    Ok(n) => {
+                        c.inbuf.extend_from_slice(&buf[..n]);
+                        // Limit work per event even if the writer never pauses.
+                        if c.inbuf.len() >= LINE_MAX {
+                            break;
+                        }
+                    }
                     Err(e) if e.kind() == ErrorKind::WouldBlock => break,
                     Err(e) if e.kind() == ErrorKind::Interrupted => {}
                     Err(e) => {
@@ -300,10 +311,15 @@ impl Server {
                 }
             }
             while let Some(pos) = c.inbuf.iter().position(|&b| b == b'\n') {
+                if pos >= LINE_MAX {
+                    c.closed = true;
+                    lines.clear();
+                    break;
+                }
                 let line: Vec<u8> = c.inbuf.drain(..=pos).collect();
                 lines.push(line);
             }
-            if c.inbuf.len() > LINE_MAX {
+            if c.inbuf.len() >= LINE_MAX {
                 warn!("client {id}: request line too long; dropping it");
                 c.closed = true;
                 lines.clear();
@@ -344,6 +360,10 @@ impl Server {
         };
         debug!("client {client}: {}", req.kind);
         match cmd {
+            Command::PresetExport => Response::ok(id, Some(json!(rc.borrow().session.state().working))),
+            Command::EffectsSet { .. } if !rc.borrow().effects_available => {
+                Response::err(id, ErrorBody::new(ErrorCode::Unavailable, "Linux effects plugin is unavailable"))
+            }
             Command::StateGet => {
                 let mut s = rc.borrow_mut();
                 let snap = s.snapshot();
@@ -357,12 +377,12 @@ impl Server {
                 Response::ok(id, Some(json!({ "level": level })))
             }
             cmd => {
-                let r = rc.borrow_mut().session.handle(cmd);
+                let r = rc.borrow_mut().session.handle_for(client, cmd);
                 match r {
                     Err(e) => Response::err(id, e),
                     Ok(out) => {
                         let desired = rc.borrow().session.desired();
-                        engine.with(|c| follow(c, desired, out.smooth));
+                        engine.with(|c| c.apply_desired(desired, out.smooth));
                         let status = engine.with(|c| c.status().clone());
                         let mut s = rc.borrow_mut();
                         s.status = status;
@@ -387,6 +407,14 @@ impl Server {
             working: st.working.clone(),
             presets: self.session.presets(),
             device: self.status.device.clone(),
+            profile: self.session.profile().map(str::to_owned),
+            route: match self.status.route {
+                Route::Linked => "linked",
+                Route::DefaultFallback => "default_fallback",
+                Route::Unknown => "unknown",
+            }
+            .into(),
+            effects_available: self.effects_available,
             preamp_db: (self.status.preamp_db * 100.0).round() / 100.0,
             headroom_db: (self.status.headroom_db * 100.0).round() / 100.0,
             overload: self.status.overload,
@@ -403,6 +431,9 @@ impl Server {
 
     /// Sends whatever changed since the last publish.
     pub fn publish(&mut self) {
+        if self.session.observe_output(self.status.device.as_ref(), self.status.route) {
+            arm(&self.tick, RETRY);
+        }
         let snap = self.snapshot();
         if self.sent.snapshot.as_ref() != Some(&snap) {
             if self.sent.snapshot.as_ref().is_some_and(|o| o.overload != snap.overload) {
@@ -450,9 +481,13 @@ impl Server {
     }
 
     /// Retries pending output and drops closed clients.
-    fn on_tick(&mut self) {
+    fn on_tick(&mut self) -> bool {
+        let bypassed = self.session.ab();
         for c in &mut self.clients {
             c.pump();
+            if c.closed {
+                self.session.release_hold(c.id);
+            }
         }
         let before = self.clients.len();
         self.clients.retain(|c| !c.closed);
@@ -460,6 +495,7 @@ impl Server {
             debug!("{} client(s) connected", self.clients.len());
         }
         self.schedule_tick();
+        bypassed && !self.session.ab()
     }
 
     /// The meter level the most demanding client asked for.
@@ -489,6 +525,10 @@ impl Server {
         self.session.flush();
         self.clients.clear();
         self._listener = None;
+        if !self.socket.symlink_metadata().is_ok_and(|m| m.file_type().is_socket() && (m.dev(), m.ino()) == self.bound)
+        {
+            return Ok(());
+        }
         match std::fs::remove_file(&self.socket) {
             Err(e) if e.kind() != ErrorKind::NotFound => Err(e),
             _ => Ok(()),

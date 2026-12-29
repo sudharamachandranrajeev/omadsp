@@ -4,7 +4,7 @@
 //! argument), prints the result and exits: 0 on success, 1 when the daemon refused the request,
 //! 2 when it can't be reached. Band numbers start at 1 here (the protocol counts from 0).
 
-use std::io::{BufRead, BufReader, Write};
+use std::io::{BufRead, BufReader, Read, Write};
 use std::os::unix::net::UnixStream;
 use std::path::PathBuf;
 use std::process::ExitCode;
@@ -115,6 +115,13 @@ enum Cmd {
 
 #[derive(Subcommand)]
 enum PresetCmd {
+    /// Import a local schema-1 JSON or AutoEq ParametricEQ file under a new name
+    Import {
+        file: PathBuf,
+        name: String,
+    },
+    /// Print current sound settings as portable JSON
+    Export,
     Next,
     Prev,
     List,
@@ -262,7 +269,11 @@ impl Conn {
         let id = self.next_id;
         self.next_id += 1;
         let req = Request::new(id, kind, payload);
-        self.tx.write_all(protocol::to_line(&req).as_bytes()).context("writing to the daemon")?;
+        let line = protocol::to_line(&req);
+        if line.len() > 64 * 1024 {
+            bail!("request exceeds the daemon's 64 KiB limit");
+        }
+        self.tx.write_all(line.as_bytes()).context("writing to the daemon")?;
         loop {
             let line = self.line()?.context("the daemon closed the connection")?;
             match serde_json::from_str::<ServerMessage>(&line) {
@@ -372,6 +383,19 @@ fn run(cli: Cli) -> Result<()> {
             ("dsp.abHold", json!({"hold": hold}))
         }
         Cmd::Preset(p) => match p {
+            PresetCmd::Import { file, name } => {
+                if !file.is_file() {
+                    bail!("choose a regular preset file");
+                }
+                let mut text = String::new();
+                std::fs::File::open(file)?.take(65537).read_to_string(&mut text)?;
+                ("preset.import", json!({"name": name, "text": text}))
+            }
+            PresetCmd::Export => {
+                let value = c.call("preset.export", json!({}))?.context("no preset returned")?;
+                println!("{}", serde_json::to_string_pretty(&value)?);
+                return Ok(());
+            }
             PresetCmd::Next => ("preset.step", json!({"delta": 1})),
             PresetCmd::Prev => ("preset.step", json!({"delta": -1})),
             PresetCmd::List => {

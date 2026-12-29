@@ -1,0 +1,11 @@
+[package]
+name = "omadsp-linux"
+description = "Linux filter graph, plugin controls and managed files"
+version.workspace = true
+edition.workspace = true
+rust-version.workspace = true
+publish.workspace = true
+
+[dependencies]
+omadsp-core.workspace = true
+serde_json.workspace = true

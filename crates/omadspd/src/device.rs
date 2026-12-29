@@ -9,6 +9,7 @@
 //! - Picker guard (ADR-9): the filter must never become the configured default sink. WirePlumber
 //!   skips smart filters when it picks a default, but not when the user picks one.
 
+use omadsp_audio::Route;
 use omadsp_core::protocol::DeviceInfo;
 
 use crate::pw::{Global, Globals};
@@ -33,13 +34,25 @@ pub fn device_info(node: &Global) -> DeviceInfo {
     }
 }
 
-/// The device the filter's playback node feeds, else the default sink named `default_sink`.
-pub fn active_device(globals: &Globals, playback: Option<u32>, default_sink: Option<&str>) -> Option<DeviceInfo> {
-    let linked = playback.and_then(|p| globals.links_from(p).first().map(|&(_, node, _)| node));
-    linked
-        .and_then(|id| globals.all.get(&id))
-        .or_else(|| default_sink.and_then(|n| globals.node_by_name(n)))
-        .map(device_info)
+/// Ignore the meter even during teardown when its registry entries can outlive the tap.
+pub fn output_route(
+    globals: &Globals,
+    playback: Option<u32>,
+    default_sink: Option<&str>,
+    meter_name: &str,
+) -> (Option<DeviceInfo>, Route) {
+    let external = |node: &&Global| node.get("node.name") != Some(meter_name);
+    if let Some(id) = playback {
+        let linked =
+            globals.links_from(id).into_iter().filter_map(|(_, node, _)| globals.all.get(&node)).find(external);
+        if let Some(node) = linked {
+            return (Some(device_info(node)), Route::Linked);
+        }
+    }
+    match default_sink.and_then(|name| globals.node_by_name(name)).filter(external) {
+        Some(node) => (Some(device_info(node)), Route::DefaultFallback),
+        None => (None, Route::Unknown),
+    }
 }
 
 /// The `name` in a `default.*` metadata value (`{ "name": "…" }`).
@@ -103,11 +116,34 @@ mod tests {
         ] {
             g.all.insert(n.id, n);
         }
-        assert_eq!(active_device(&g, Some(10), Some("hdmi")).unwrap().node, "hdmi", "not linked: default");
+        assert_eq!(
+            output_route(&g, Some(10), Some("hdmi"), "omadsp_meter").0.unwrap().node,
+            "hdmi",
+            "not linked: default"
+        );
         g.all.insert(40, link(40, 10, 11, 20, 21));
-        let d = active_device(&g, Some(10), Some("hdmi")).unwrap();
+        let d = output_route(&g, Some(10), Some("hdmi"), "omadsp_meter").0.unwrap();
         assert_eq!((d.node.as_str(), d.description.as_str(), d.rate), ("speakers", "Speaker Output", Some(48000)));
-        assert!(active_device(&g, None, None).is_none());
+        assert_eq!(output_route(&g, None, None, "omadsp_meter"), (None, Route::Unknown));
+    }
+
+    #[test]
+    fn meter_is_not_an_output_during_device_switches() {
+        let mut g = Globals::default();
+        let meter = "custom_meter";
+        g.all.insert(20, node(20, &[("node.name", meter)]));
+        g.all.insert(30, node(30, &[("node.name", "headphones")]));
+        g.all.insert(40, link(40, 10, 11, 20, 21));
+        let route = |g: &Globals, default| output_route(g, Some(10), default, meter);
+        assert_eq!(route(&g, None), (None, Route::Unknown));
+        assert_eq!(route(&g, Some(meter)), (None, Route::Unknown));
+        let (fallback, source) = route(&g, Some("headphones"));
+        assert_eq!(source, Route::DefaultFallback);
+        assert_eq!(fallback.unwrap().node, "headphones");
+        g.all.insert(41, link(41, 10, 11, 30, 31));
+        let (linked, source) = route(&g, None);
+        assert_eq!(source, Route::Linked);
+        assert_eq!(linked.unwrap().node, "headphones");
     }
 
     #[test]

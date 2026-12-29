@@ -23,7 +23,7 @@
 
 use std::time::{Duration, Instant};
 
-use omadsp_core::controls::{self, Controls, EQ, LIM, LiveStep, PRE};
+use omadsp_linux::controls::{self, Controls, EQ, LIM, LiveStep, PRE};
 
 use crate::pw::Ramp;
 
@@ -248,6 +248,9 @@ impl Attached {
         let mut params = Vec::new();
         if self.stages_on == t.ab {
             params.extend(stage_switches(!t.ab));
+            if self.have.contains_key("fx:width") {
+                params.push(("fx:enabled".into(), if t.ab { 0.0 } else { 1.0 }));
+            }
             self.stages_on = !t.ab;
         }
         if self.pending_smooth {
@@ -671,6 +674,25 @@ mod tests {
         let acts = run(&mut ap, t0, t1 + 21 * MS, t1 + 500 * MS);
         // After 25 + 50 ms; -6 dB from 0.4: 45 ms.
         assert_eq!(acts, [(375, vol(Line::Capture, 0.2, Some(45)))]);
+    }
+
+    #[test]
+    fn comparison_switches_the_optional_effects_with_the_other_stages() {
+        let t0 = Instant::now();
+        let mut ap = running_steady(t0);
+        let mut tg = target(true);
+        tg.controls.insert("fx:width".into(), 1.5);
+        ap.attached.as_mut().unwrap().have = tg.controls.clone();
+        for (ms, ab, value) in [(300, true, 0.), (1300, false, 1.)] {
+            tg.ab = ab;
+            ap.set_target(tg.clone(), false);
+            let acts = run(&mut ap, t0, t0 + ms * MS, t0 + (ms + 990) * MS);
+            assert!(
+                acts.iter().any(
+                    |(_, action)| matches!(action, Action::Params(p) if p.contains(&("fx:enabled".into(), value)))
+                )
+            );
+        }
     }
 
     #[test]

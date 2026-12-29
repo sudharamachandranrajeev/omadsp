@@ -1,0 +1,10 @@
+[package]
+name = "omadsp-audio"
+description = "Portable audio backend contract"
+version.workspace = true
+edition.workspace = true
+rust-version.workspace = true
+publish.workspace = true
+
+[dependencies]
+omadsp-core.workspace = true

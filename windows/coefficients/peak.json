@@ -1,0 +1,9 @@
+{
+  "schema": 1,
+  "name": "W1 reference peak",
+  "eq": { "mode": "parametric" },
+  "parametric": [
+    { "type": "peak", "ch": "both", "f": 1000, "g": 6, "q": 1, "on": true }
+  ],
+  "preamp": { "auto": false, "db": -7 }
+}

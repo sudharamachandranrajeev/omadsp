@@ -1,0 +1,35 @@
+{
+  "schemaVersion": 1,
+  "id": "brahma.omadsp",
+  "name": "OmaDSP",
+  "version": "0.5.0",
+  "description": "EQ, preamp and presets for the OmaDSP daemon",
+  "kinds": [
+    "bar-widget"
+  ],
+  "entryPoints": {
+    "barWidget": "BarWidget.qml"
+  },
+  "barWidget": {
+    "displayName": "OmaDSP",
+    "category": "Audio",
+    "allowMultiple": false,
+    "defaultSection": "right",
+    "defaults": {
+      "scroll": "preamp"
+    },
+    "schema": [
+      {
+        "key": "scroll",
+        "type": "enum",
+        "label": "Scroll wheel",
+        "options": [
+          "preamp",
+          "presets"
+        ],
+        "defaultValue": "preamp",
+        "description": "Adjust input gain or step through saved presets."
+      }
+    ]
+  }
+}

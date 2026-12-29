@@ -14,8 +14,8 @@ use std::rc::Rc;
 use std::time::Duration;
 
 use anyhow::{Context, Result, bail};
-use omadsp_core::graph;
 use omadsp_core::model::builtin_presets;
+use omadsp_linux::graph;
 use omadspd::engine::{Core, Desired, Engine, Options, Status};
 use pipewire::loop_::IoSource;
 use pipewire::spa::support::system::IoFlags;

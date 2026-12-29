@@ -55,12 +55,12 @@ pub struct Preset {
     pub parametric: Vec<ParamBand>,
     pub preamp: Preamp,
     pub tone: Tone,
-    // Stored so presets round-trip; applied from Phase 4 on.
     pub stereo: Stereo,
     pub crossfeed: Crossfeed,
     pub spatial: Spatial,
     pub reverb: Reverb,
     pub leveler: Leveler,
+    pub compressor: Compressor,
     pub limiter: Limiter,
 }
 
@@ -216,6 +216,20 @@ pub struct Leveler {
 
 #[derive(Clone, Debug, PartialEq, Serialize, Deserialize)]
 #[serde(default)]
+pub struct Compressor {
+    pub on: bool,
+    pub threshold_db: f64,
+    pub ratio: f64,
+}
+
+impl Default for Compressor {
+    fn default() -> Self {
+        Self { on: false, threshold_db: -18.0, ratio: 3.0 }
+    }
+}
+
+#[derive(Clone, Debug, PartialEq, Serialize, Deserialize)]
+#[serde(default)]
 pub struct Limiter {
     pub ceiling_dbtp: f64,
     pub release_ms: f64,
@@ -236,6 +250,7 @@ impl Default for Preset {
             spatial: Spatial::default(),
             reverb: Reverb::default(),
             leveler: Leveler::default(),
+            compressor: Compressor::default(),
             limiter: Limiter::default(),
         }
     }
@@ -367,6 +382,8 @@ impl Preset {
         self.stereo.width = clamp(self.stereo.width, &(0.0..=2.0), 1.0);
         self.reverb.wet = clamp(self.reverb.wet, &(0.0..=1.0), 0.0);
         self.leveler.target_lufs = clamp(self.leveler.target_lufs, &(-40.0..=-6.0), -18.0);
+        self.compressor.threshold_db = clamp(self.compressor.threshold_db, &(-60.0..=0.0), -18.0);
+        self.compressor.ratio = clamp(self.compressor.ratio, &(1.0..=20.0), 3.0);
 
         self.limiter.ceiling_dbtp = clamp(self.limiter.ceiling_dbtp, &CEILING_DBTP, -1.0);
         self.limiter.release_ms = clamp(self.limiter.release_ms, &RELEASE_MS, 5.0);
@@ -382,13 +399,21 @@ impl Preset {
         graphic_q(self.eq.bands, self.eq.range)
     }
 
-    /// Whether every stage is neutral (the EQ stages could be bypassed bit-exactly).
+    /// Whether the EQ, tone and optional effect settings are neutral.
     pub fn is_flat(&self) -> bool {
         let user_eq_flat = match self.eq.mode {
             EqMode::Graphic => self.eq.gains.iter().all(|&g| g == 0.0),
             EqMode::Parametric => self.parametric.iter().all(|b| !b.on || (b.kind.uses_gain() && b.g == 0.0)),
         };
-        user_eq_flat && self.tone.bass.db == 0.0 && self.tone.treble.db == 0.0
+        user_eq_flat
+            && self.tone.bass.db == 0.0
+            && self.tone.treble.db == 0.0
+            && self.stereo == Stereo::default()
+            && self.crossfeed.mode == CrossfeedMode::Off
+            && self.spatial.mode == SpatialMode::Off
+            && self.reverb.wet == 0.0
+            && !self.leveler.on
+            && (!self.compressor.on || self.compressor.ratio == 1.0)
     }
 }
 
@@ -558,6 +583,19 @@ mod tests {
         let once = p.clone();
         p.sanitize();
         assert_eq!(p, once);
+    }
+
+    #[test]
+    fn effects_migrate_clamp_and_round_trip() {
+        let mut p = Preset::from_json(r#"{"compressor":{"on":true,"threshold_db":-99,"ratio":25}}"#).unwrap();
+        assert_eq!(p.compressor, Compressor { on: true, threshold_db: -60.0, ratio: 20.0 });
+        assert!(!p.is_flat());
+        assert_eq!(Preset::from_json(&serde_json::to_string(&p).unwrap()).unwrap(), p);
+        p.compressor = Preset::from_json("{}").unwrap().compressor;
+        assert_eq!(p.compressor, Compressor::default());
+        assert!(p.is_flat());
+        p.stereo.mono = true;
+        assert!(!p.is_flat());
     }
 
     #[test]

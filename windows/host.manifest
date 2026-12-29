@@ -1,0 +1,7 @@
+<?xml version="1.0" encoding="UTF-8" standalone="yes"?>
+<assembly xmlns="urn:schemas-microsoft-com:asm.v1" manifestVersion="1.0">
+  <assemblyIdentity type="win32" name="OmaDSP.W1.PrivateHost" version="1.0.0.0" processorArchitecture="amd64"/>
+  <file name="OmaDSP-W1.dll">
+    <comClass clsid="{34440435-4410-4E8B-9FDC-0B6032E9C2CC}" threadingModel="Both"/>
+  </file>
+</assembly>

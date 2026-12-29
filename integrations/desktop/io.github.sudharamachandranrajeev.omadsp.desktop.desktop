@@ -1,0 +1,16 @@
+[Desktop Entry]
+Type=Application
+Name=OmaDSP
+GenericName=Audio Equalizer
+Comment=Adjust the system equalizer, tone and presets
+Icon=audio-card
+Exec=omadsp-desktop
+TryExec=omadsp-desktop
+Terminal=false
+Categories=AudioVideo;Audio;Mixer;
+Keywords=Equalizer;EQ;PipeWire;DSP;
+Actions=Quick;
+
+[Desktop Action Quick]
+Name=Quick controls
+Exec=omadsp-desktop --quick

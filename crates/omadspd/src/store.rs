@@ -15,8 +15,8 @@ use std::path::{Path, PathBuf};
 use anyhow::{Context, Result};
 use tracing::warn;
 
-use omadsp_core::managed_file;
-use omadsp_core::model::{Preset, State};
+use omadsp_core::model::{PROFILES_SCHEMA, Preset, Profiles, State};
+use omadsp_linux::managed_file;
 
 /// A user preset and the file it lives in.
 #[derive(Clone, Debug, PartialEq)]
@@ -90,6 +90,9 @@ impl Store {
         paths.sort();
         let mut out = Vec::new();
         for path in paths {
+            if !fs::symlink_metadata(&path).is_ok_and(|m| m.is_file()) {
+                continue;
+            }
             match fs::read_to_string(&path)
                 .map_err(|e| e.to_string())
                 .and_then(|t| Preset::from_json(&t).map_err(|e| e.to_string()))
@@ -132,6 +135,9 @@ impl Store {
     /// The saved state, or the first-run defaults.
     pub fn load_state(&self) -> State {
         let path = self.state_path();
+        if !fs::symlink_metadata(&path).is_ok_and(|m| m.is_file()) {
+            return State::default();
+        }
         let text = match fs::read_to_string(&path) {
             Ok(t) => t,
             Err(e) if e.kind() == io::ErrorKind::NotFound => return State::default(),
@@ -142,12 +148,30 @@ impl Store {
         };
         match State::from_json(&text) {
             Ok(s) => s,
+            Err(e @ omadsp_core::model::ModelError::NewerSchema { .. }) => {
+                warn!("{}: {e}; preserving newer state", path.display());
+                State::default()
+            }
             Err(e) => {
                 warn!("{} is unusable ({e}); starting from defaults", path.display());
                 if managed_file::is_managed(&text) {
-                    let bad = path.with_extension("json.bad");
-                    if let Err(e) = fs::rename(&path, &bad) {
-                        warn!("can't move it to {}: {e}", bad.display());
+                    // Link first so a second recovery never overwrites a previous backup.
+                    for i in 0..100 {
+                        let bad = if i == 0 {
+                            path.with_extension("json.bad")
+                        } else {
+                            path.with_extension(format!("json.bad.{i}"))
+                        };
+                        match fs::hard_link(&path, &bad) {
+                            Err(e) if e.kind() == io::ErrorKind::AlreadyExists => continue,
+                            Err(e) => warn!("can't preserve {}: {e}", path.display()),
+                            Ok(()) => {
+                                if let Err(e) = fs::remove_file(&path) {
+                                    warn!("can't move {} aside: {e}", path.display());
+                                }
+                            }
+                        }
+                        break;
                     }
                 }
                 State::default()
@@ -156,7 +180,45 @@ impl Store {
     }
 
     pub fn save_state(&self, s: &State) -> io::Result<()> {
+        let path = self.state_path();
+        managed_file::check_writable(&path)?;
+        if path.try_exists()? && State::from_json(&fs::read_to_string(path)?).is_err() {
+            return Err(io::Error::new(io::ErrorKind::InvalidData, "unrecovered state file"));
+        }
         managed_file::write(&self.state_path(), &to_json(s), 0o600)
+    }
+
+    /// Reject unknown schemas or fields instead of replacing them with defaults on the next edit.
+    pub fn load_profiles(&self) -> io::Result<Profiles> {
+        let path = self.config_dir.join("profiles.json");
+        managed_file::check_writable(&path)?;
+        let text = match fs::read_to_string(&path) {
+            Err(e) if e.kind() == io::ErrorKind::NotFound => return Ok(Profiles::default()),
+            r => r?,
+        };
+        let mut v: serde_json::Value = serde_json::from_str(&text)?;
+        let profiles: Profiles = serde_json::from_str(&text)?;
+        let mut keys = std::collections::BTreeSet::new();
+        if v["schema"] != PROFILES_SCHEMA
+            || !v["profiles"].is_array()
+            || v.as_object_mut().and_then(|o| o.remove("//")).as_ref().and_then(|v| v.as_str())
+                != Some(managed_file::JSON_MARKER_KEY)
+            || !omadsp_core::import::known_fields(&v, &serde_json::to_value(&profiles)?)
+            || profiles.profiles.iter().any(|p| p.device_key.is_empty() || !keys.insert(&p.device_key))
+        {
+            return Err(io::Error::new(io::ErrorKind::InvalidData, "unknown or invalid device profiles"));
+        }
+        Ok(profiles)
+    }
+
+    pub fn save_profiles(&self, before: &Profiles, after: &Profiles) -> io::Result<()> {
+        if self.load_profiles()? != *before {
+            return Err(io::Error::new(
+                io::ErrorKind::PermissionDenied,
+                "device profiles changed outside this session",
+            ));
+        }
+        managed_file::write(&self.config_dir.join("profiles.json"), &to_json(after), 0o600)
     }
 }
 
@@ -170,6 +232,29 @@ pub(crate) mod tests {
             .join(format!("store-{tag}-{}", std::process::id()));
         let _ = fs::remove_dir_all(&d);
         Store::new(d.join("config"), d.join("state"))
+    }
+
+    #[test]
+    fn invalid_or_foreign_profiles_are_never_replaced() {
+        let st = tmp_store("device-invalid");
+        fs::create_dir_all(&st.config_dir).unwrap();
+        let path = st.config_dir.join("profiles.json");
+        let defaults = Profiles::default();
+        for text in [
+            r#"{"schema":1,"profiles":[]}"#.to_string(),
+            to_json(&serde_json::json!({"schema": 2,"profiles":[]})),
+            to_json(&serde_json::json!({"schema": 1,"profiles":[],"extra":true})),
+            format!("{{{},", managed_file::JSON_MARKER),
+        ] {
+            fs::write(&path, &text).unwrap();
+            assert!(st.save_profiles(&defaults, &defaults).is_err());
+            assert_eq!(fs::read_to_string(&path).unwrap(), text);
+        }
+        let link = st.config_dir.join("link-target");
+        fs::rename(&path, &link).unwrap();
+        std::os::unix::fs::symlink(&link, &path).unwrap();
+        assert!(st.save_profiles(&defaults, &defaults).is_err());
+        assert!(path.is_symlink());
     }
 
     #[test]
@@ -223,12 +308,35 @@ pub(crate) mod tests {
     }
 
     #[test]
+    fn recovery_preserves_existing_backups_and_symlinks() {
+        let st = tmp_store("recovery");
+        fs::create_dir_all(&st.state_dir).unwrap();
+        let old = st.state_dir.join("state.json.bad");
+        fs::write(&old, "previous").unwrap();
+        let broken = format!("{{\n  {},\n  broken", managed_file::JSON_MARKER);
+        fs::write(st.state_path(), &broken).unwrap();
+        st.load_state();
+        let backup = st.state_dir.join("state.json.bad.1");
+        assert_eq!(fs::read_to_string(&old).unwrap(), "previous");
+        assert_eq!(fs::read_to_string(&backup).unwrap(), broken);
+        std::os::unix::fs::symlink(&backup, st.state_path()).unwrap();
+        st.load_state();
+        assert!(st.state_path().is_symlink());
+        assert!(st.save_state(&State::default()).is_err());
+        assert_eq!(fs::read_to_string(backup).unwrap(), broken);
+    }
+
+    #[test]
     fn unusable_state_is_moved_aside() {
         let st = tmp_store("bad");
         fs::create_dir_all(&st.state_dir).unwrap();
         let text = format!("{{\n  {},\n  \"schema\": 99\n}}\n", managed_file::JSON_MARKER);
-        fs::write(st.state_path(), text).unwrap();
+        fs::write(st.state_path(), &text).unwrap();
         assert_eq!(st.load_state(), State::default());
+        assert!(st.save_state(&State::default()).is_err());
+        assert_eq!(fs::read_to_string(st.state_path()).unwrap(), text);
+        fs::write(st.state_path(), format!("{{\n  {},\n  broken", managed_file::JSON_MARKER)).unwrap();
+        st.load_state();
         assert!(!st.state_path().exists());
         assert!(st.state_dir.join("state.json.bad").exists());
     }

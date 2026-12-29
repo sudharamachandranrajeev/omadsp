@@ -1,6 +1,6 @@
 [package]
 name = "omadsp-core"
-description = "omadsp model, graph generator and DSP math (no PipeWire dependency)"
+description = "Portable presets, protocol and DSP mathematics"
 version.workspace = true
 edition.workspace = true
 rust-version.workspace = true

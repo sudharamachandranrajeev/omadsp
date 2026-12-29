@@ -1,0 +1,12 @@
+{
+  "schema": 1,
+  "name": "Left 1 kHz",
+  "eq": { "mode": "parametric" },
+  "parametric": [{ "type": "peak", "ch": "left", "f": 1000, "g": 6, "q": 1, "on": true }],
+  "preamp": { "db": -1, "auto": true },
+  "stereo": { "mono": true },
+  "crossfeed": { "mode": "high" },
+  "spatial": { "mode": "virtual71" },
+  "reverb": { "wet": 0.25 },
+  "leveler": { "on": true, "target_lufs": -16.0 }
+}

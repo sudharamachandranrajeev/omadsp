@@ -1,0 +1,7 @@
+# Optional Hyprland bindings. No shell settings are changed by the build.
+# Check for conflicts before assigning. Requires both executables on PATH.
+bind = SUPER SHIFT, E, exec, omadsp-desktop --quick
+bind = SUPER SHIFT, D, exec, omadsp toggle
+bind = SUPER SHIFT, B, exec, omadsp ab
+binde = SUPER SHIFT, Up, exec, omadsp preamp --delta 0.5
+binde = SUPER SHIFT, Down, exec, omadsp preamp --delta -0.5

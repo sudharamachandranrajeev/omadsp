@@ -34,16 +34,12 @@ pub mod event {
 /// Request types PROMPT §8.2 lists for later phases. The daemon answers them with
 /// `not_implemented` so clients can tell "not yet" from a typo.
 pub const LATER_PHASE_TYPES: &[&str] = &[
-    "preset.import",
-    "preset.export",
     "stereo.set",
     "crossfeed.set",
     "spatial.set",
     "reverb.set",
     "leveler.set",
     "output.set",
-    "profile.assign",
-    "profile.clear",
     "autoeq.search",
     "autoeq.apply",
 ];
@@ -196,11 +192,30 @@ pub struct ShelfPatch {
 #[derive(Clone, Debug, PartialEq)]
 pub enum Command {
     StateGet,
+    PresetImport {
+        name: String,
+        text: String,
+    },
+    PresetExport,
+    ProfileAssign {
+        preset: String,
+        key: String,
+    },
+    ProfileClear {
+        key: String,
+    },
+    EffectsSet {
+        patch: Value,
+    },
     DspSetEnabled {
         enabled: bool,
     },
     DspToggle,
     /// A/B: while held, every stage is bypassed (ADR-4).
+    /// Temporary bypass owned by the requesting connection.
+    DspAbMomentary {
+        hold: bool,
+    },
     DspAbHold {
         hold: bool,
     },
@@ -286,6 +301,10 @@ macro_rules! p {
 p!(Enabled { enabled: bool });
 p!(Hold { hold: bool });
 p!(Name { name: String });
+p!(Import { name: String, text: String });
+p!(Assignment { preset: String, key: String });
+p!(DeviceKey { key: String });
+p!(Empty {});
 p!(OptName { #[serde(default)] name: Option<String> });
 p!(Step { delta: i32 });
 p!(Rename { from: String, to: String });
@@ -325,8 +344,23 @@ impl Command {
         let v = req.payload.clone();
         let cmd = match k {
             "state.get" => Command::StateGet,
+            "preset.import" => {
+                let Import { name, text } = payload(k, v)?;
+                Command::PresetImport { name, text }
+            }
+            "preset.export" => {
+                payload::<Empty>(k, v)?;
+                Command::PresetExport
+            }
+            "profile.assign" => {
+                let a = payload::<Assignment>(k, v)?;
+                Command::ProfileAssign { preset: a.preset, key: a.key }
+            }
+            "profile.clear" => Command::ProfileClear { key: payload::<DeviceKey>(k, v)?.key },
+            "effects.set" => Command::EffectsSet { patch: v },
             "dsp.setEnabled" => Command::DspSetEnabled { enabled: payload::<Enabled>(k, v)?.enabled },
             "dsp.toggle" => Command::DspToggle,
+            "dsp.abMomentary" => Command::DspAbMomentary { hold: payload::<Hold>(k, v)?.hold },
             "dsp.abHold" => Command::DspAbHold { hold: payload::<Hold>(k, v)?.hold },
             "preset.apply" => Command::PresetApply { name: payload::<Name>(k, v)?.name },
             "preset.step" => Command::PresetStep { delta: payload::<Step>(k, v)?.delta },
@@ -448,6 +482,12 @@ pub struct Snapshot {
     pub working: Preset,
     pub presets: Vec<PresetInfo>,
     pub device: Option<DeviceInfo>,
+    #[serde(default)]
+    pub profile: Option<String>,
+    #[serde(default)]
+    pub route: String,
+    #[serde(default)]
+    pub effects_available: bool,
     /// Gain applied at the head of the chain: `working.preamp.db` plus the auto part.
     pub preamp_db: f64,
     /// The auto-headroom part (≤ 0), 0 when auto is off.

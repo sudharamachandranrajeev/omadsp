@@ -1,0 +1,15 @@
+# Local binary build. build.sh pins the version and SHA-256 before makepkg.
+pkgname=omadsp
+pkgver=0.9.0
+pkgrel=1
+pkgdesc='PipeWire equalizer with a desktop controller and optional Omarchy integration'
+arch=('x86_64')
+license=('LicenseRef-Unspecified')
+depends=('pipewire>=1:1.6.6' 'pipewire-audio' 'wireplumber>=0.5' 'lsp-plugins-lv2' 'gtk3' 'gcc-libs' 'glibc')
+options=('!strip' '!debug' '!lto')
+source=("omadsp-${pkgver}-payload.tar")
+sha256sums=('@PAYLOAD_SHA256@')
+
+package() {
+    cp -a --no-preserve=ownership "$srcdir/usr" "$pkgdir/"
+}

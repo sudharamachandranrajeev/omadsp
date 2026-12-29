@@ -1,0 +1,4 @@
+LIBRARY OmaDSP-W1
+EXPORTS
+    DllGetClassObject
+    DllCanUnloadNow

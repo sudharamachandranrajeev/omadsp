@@ -12,8 +12,9 @@
 
 use std::ops::RangeInclusive;
 
-use omadsp_core::model::{self, EqMode, ParamBand, Preset, State};
-use omadsp_core::protocol::{BandPatch, Command, ErrorBody, ErrorCode, PresetInfo, ShelfPatch};
+use omadsp_audio::Route;
+use omadsp_core::model::{self, EqMode, ParamBand, Preset, Profile, Profiles, State};
+use omadsp_core::protocol::{BandPatch, Command, DeviceInfo, ErrorBody, ErrorCode, PresetInfo, ShelfPatch};
 use tracing::warn;
 
 use crate::engine::Desired;
@@ -33,8 +34,13 @@ pub struct Session {
     store: Store,
     builtins: Vec<Preset>,
     user: Vec<UserPreset>,
+    profiles: Profiles,
+    output: Option<DeviceInfo>,
+    linked: bool,
+    pending_profile: bool,
     state: State,
     ab: bool,
+    holds: std::collections::BTreeSet<u64>,
     /// `state` differs from `state.json`.
     unsaved: bool,
 }
@@ -112,6 +118,38 @@ fn patch_shelf(s: &mut model::Shelf, p: &ShelfPatch, freqs: &RangeInclusive<f64>
     Ok(())
 }
 
+/// Merge a partial update into a typed copy of the current effect settings. A failure must
+/// never leave a partially modified working preset.
+fn patch_effects(current: &Preset, patch: serde_json::Value) -> Result<Preset, ErrorBody> {
+    let invalid = || err(ErrorCode::InvalidValue, "invalid effect settings");
+    let updates = patch.as_object().filter(|o| !o.is_empty()).ok_or_else(invalid)?;
+    let mut value = serde_json::to_value(current).expect("preset serializes");
+    for (effect, update) in updates {
+        if !matches!(effect.as_str(), "stereo" | "crossfeed" | "spatial" | "reverb" | "leveler" | "compressor") {
+            return Err(invalid());
+        }
+        let fields = update.as_object().filter(|o| !o.is_empty()).ok_or_else(invalid)?;
+        for (key, val) in fields {
+            let slot = value[effect].get_mut(key).ok_or_else(invalid)?;
+            *slot = val.clone();
+        }
+    }
+    let candidate: Preset = serde_json::from_value(value).map_err(|_| invalid())?;
+    let mut checked = candidate.clone();
+    checked.sanitize();
+    if candidate != checked {
+        return Err(invalid());
+    }
+    if (updates.contains_key("crossfeed") && candidate.crossfeed.mode == model::CrossfeedMode::Custom)
+        || (updates.contains_key("spatial")
+            && (candidate.spatial.mode == model::SpatialMode::Virtual71 || candidate.spatial.hrtf.is_some()))
+        || (updates.contains_key("reverb") && candidate.reverb.ir.is_some())
+    {
+        return Err(err(ErrorCode::Unavailable, "custom filters and impulse responses are unavailable"));
+    }
+    Ok(candidate)
+}
+
 impl Session {
     /// Loads presets and state. A state whose preset no longer exists keeps its working copy,
     /// marked dirty.
@@ -132,7 +170,23 @@ impl Session {
         });
         user.sort_by_key(|u| u.preset.name.to_lowercase());
         let state = store.load_state();
-        let mut s = Session { store, builtins, user, state, ab: false, unsaved: false };
+        let profiles = store.load_profiles().unwrap_or_else(|e| {
+            warn!("can't load device profiles: {e}");
+            Profiles::default()
+        });
+        let mut s = Session {
+            store,
+            builtins,
+            user,
+            state,
+            ab: false,
+            holds: Default::default(),
+            unsaved: false,
+            profiles,
+            output: None,
+            linked: false,
+            pending_profile: false,
+        };
         s.state.dirty = s.compute_dirty();
         s
     }
@@ -141,12 +195,113 @@ impl Session {
         &self.state
     }
 
+    /// Observe route changes synchronously but defer engine updates until the observer returns.
+    pub(crate) fn observe_output(&mut self, device: Option<&DeviceInfo>, route: Route) -> bool {
+        let device = device.filter(|d| {
+            route != Route::Unknown
+                && ["bt:", "node:"]
+                    .iter()
+                    .any(|prefix| d.key.strip_prefix(prefix).is_some_and(|s| !s.trim().is_empty()))
+        });
+        let linked = device.is_some() && route == Route::Linked;
+        if self.linked != linked || self.output.as_ref().map(|d| &d.key) != device.map(|d| &d.key) {
+            self.pending_profile = linked && !self.state.dirty;
+        }
+        self.output = device.cloned();
+        self.linked = linked;
+        self.pending_profile
+    }
+
+    pub(crate) fn profile(&self) -> Option<&str> {
+        let device = self.output.as_ref()?;
+        self.profiles.profiles.iter().find(|p| p.device_key == device.key)?.preset.as_deref()
+    }
+
+    pub(crate) fn apply_pending_profile(&mut self) -> bool {
+        if !std::mem::take(&mut self.pending_profile) || self.state.dirty {
+            return false;
+        }
+        let Some(p) = self.profile().and_then(|name| self.find(name)).cloned() else {
+            return false;
+        };
+        if self.state.preset == p.name {
+            return false;
+        }
+        self.load_preset(p);
+        self.unsaved = true;
+        true
+    }
+
+    fn assign(&mut self, key: String, preset: Option<String>) -> Result<bool, ErrorBody> {
+        let device = self.output.as_ref().ok_or_else(|| err(ErrorCode::Unavailable, "no stable output device"))?;
+        if device.key != key {
+            return Err(err(ErrorCode::Unavailable, "output changed, try again"));
+        }
+        let p = preset
+            .map(|name| self.find(&name).cloned().ok_or_else(|| err(ErrorCode::NotFound, "unknown preset")))
+            .transpose()?;
+        let mut next = self.profiles.clone();
+        let existing = next.profiles.iter_mut().find(|a| a.device_key == device.key);
+        if let Some(entry) = existing {
+            entry.preset = p.as_ref().map(|p| p.name.clone());
+            if entry.preset.is_none() && entry.correction.is_none() {
+                next.profiles.retain(|a| a.device_key != device.key);
+            }
+        } else if let Some(p) = &p {
+            next.profiles.push(Profile {
+                device_key: device.key.clone(),
+                label: device.description.clone(),
+                preset: Some(p.name.clone()),
+                correction: None,
+            });
+        }
+        self.store.save_profiles(&self.profiles, &next).map_err(|e| io_err("saving device profile", e))?;
+        self.profiles = next;
+        self.pending_profile = false;
+        if let Some(p) = p
+            && self.linked
+            && !self.state.dirty
+        {
+            self.load_preset(p);
+            return Ok(true);
+        }
+        Ok(false)
+    }
+
+    fn check_unassigned(&self, name: &str) -> Result<(), ErrorBody> {
+        if self
+            .profiles
+            .profiles
+            .iter()
+            .any(|p| p.preset.as_ref().is_some_and(|s| s.to_lowercase() == name.to_lowercase()))
+        {
+            return Err(err(ErrorCode::Locked, "clear this preset's device assignments first"));
+        }
+        Ok(())
+    }
+
     pub fn ab(&self) -> bool {
-        self.ab
+        self.ab || !self.holds.is_empty()
+    }
+
+    pub(crate) fn release_hold(&mut self, client: u64) {
+        self.holds.remove(&client);
+    }
+
+    pub(crate) fn handle_for(&mut self, client: u64, cmd: Command) -> Result<Outcome, ErrorBody> {
+        if let Command::DspAbMomentary { hold } = cmd {
+            if hold {
+                self.holds.insert(client);
+            } else {
+                self.release_hold(client);
+            }
+            return Ok(Outcome::default());
+        }
+        self.handle(cmd)
     }
 
     pub fn desired(&self) -> Desired {
-        Desired { enabled: self.state.enabled, ab: self.ab, preset: self.state.working.clone() }
+        Desired { enabled: self.state.enabled, ab: self.ab(), preset: self.state.working.clone() }
     }
 
     /// Built-ins first, then user presets by name: the `preset.step` order.
@@ -195,6 +350,7 @@ impl Session {
     }
 
     fn load_preset(&mut self, p: Preset) {
+        self.pending_profile = false;
         self.state.preset = p.name.clone();
         self.state.working = Preset { locked: false, ..p };
     }
@@ -205,9 +361,35 @@ impl Session {
         let mut smooth = false;
         let w = &mut self.state.working;
         match cmd {
-            Command::StateGet | Command::MeterSubscribe { .. } => {}
+            Command::StateGet | Command::MeterSubscribe { .. } | Command::PresetExport => {}
+            Command::EffectsSet { patch } => {
+                *w = patch_effects(w, patch)?;
+                smooth = true;
+            }
+            Command::ProfileAssign { preset, key } => smooth = self.assign(key, Some(preset))?,
+            Command::ProfileClear { key } => smooth = self.assign(key, None)?,
+            Command::PresetImport { name, text } => {
+                let name = valid_name(&name)?;
+                if self.find(&name).is_some() {
+                    return Err(err(ErrorCode::Exists, "choose a new preset name"));
+                }
+                let p = Preset {
+                    name,
+                    locked: false,
+                    ..omadsp_core::import::parse(&text).map_err(|e| err(ErrorCode::InvalidValue, e))?
+                };
+                let path = self.store.new_preset_path(&p.name, &self.user);
+                self.store.write_preset(&path, &p).map_err(|e| io_err("importing preset", e))?;
+                self.user.push(UserPreset { path, preset: p.clone() });
+                self.sort_user();
+                if !self.state.dirty {
+                    self.load_preset(p);
+                    smooth = true;
+                }
+            }
             Command::DspSetEnabled { enabled } => self.state.enabled = enabled,
             Command::DspToggle => self.state.enabled = !self.state.enabled,
+            Command::DspAbMomentary { .. } => return Err(err(ErrorCode::BadRequest, "a connection is required")),
             Command::DspAbHold { hold } => self.ab = hold,
             Command::PresetApply { name } => {
                 let p =
@@ -259,6 +441,7 @@ impl Session {
             Command::PresetRename { from, to } => {
                 let to = valid_name(&to)?;
                 let i = self.writable(&from)?;
+                self.check_unassigned(&from)?;
                 if self.find(&to).is_some_and(|p| !p.name.eq_ignore_ascii_case(&from)) {
                     return Err(err(ErrorCode::Exists, format!("a preset called {to:?} already exists")));
                 }
@@ -282,6 +465,7 @@ impl Session {
             }
             Command::PresetDelete { name } => {
                 let i = self.writable(&name)?;
+                self.check_unassigned(&name)?;
                 self.store.delete_preset(&self.user[i].path).map_err(|e| io_err("deleting the preset", e))?;
                 self.user.remove(i);
             }
@@ -430,6 +614,9 @@ impl Session {
         self.state.dirty = self.compute_dirty();
         if self.state != before {
             self.unsaved = true;
+            if self.state.working != before.working || self.state.preset != before.preset {
+                self.pending_profile = false;
+            }
         }
         Ok(Outcome { smooth })
     }
@@ -469,6 +656,132 @@ mod tests {
 
     fn code(r: Result<Outcome, ErrorBody>) -> ErrorCode {
         r.expect_err("expected an error").code
+    }
+
+    fn output(key: &str) -> DeviceInfo {
+        DeviceInfo { key: key.into(), ..DeviceInfo::default() }
+    }
+
+    #[test]
+    fn assignments_follow_links_only_and_survive_restart() {
+        let store = tmp_store("profiles-reconnect");
+        let mut s = Session::load(store.clone());
+        let a = output("node:speakers");
+        let b = output("bt:headset");
+        s.observe_output(Some(&a), Route::DefaultFallback);
+        run(&mut s, "profile.assign", json!({"key":"node:speakers","preset":"warm v"})).unwrap();
+        assert_eq!(s.profile(), Some("Warm V"));
+        assert!(run(&mut s, "profile.clear", json!({"key":"bt:headset"})).is_err());
+        assert!(run(&mut s, "profile.assign", json!({"key":"bt:headset","preset":"Flat"})).is_err());
+        assert_eq!(s.profile(), Some("Warm V"));
+        assert_eq!(s.state.preset, FLAT);
+        s.observe_output(Some(&b), Route::Linked);
+        run(&mut s, "profile.assign", json!({"key":"bt:headset","preset":"Vocal"})).unwrap();
+        assert_eq!(s.state.preset, "Vocal");
+        s.flush();
+        let mut s = Session::load(store.clone());
+        assert!(s.observe_output(Some(&a), Route::Linked));
+        run(&mut s, "dsp.toggle", json!({})).unwrap();
+        assert!(s.apply_pending_profile());
+        assert_eq!(s.state.preset, "Warm V");
+        assert!(s.unsaved());
+        run(&mut s, "preset.apply", json!({"name":"Flat"})).unwrap();
+        assert!(!s.observe_output(Some(&a), Route::Linked));
+        assert!(!s.apply_pending_profile());
+        s.observe_output(Some(&b), Route::Linked);
+        assert!(s.apply_pending_profile());
+        assert_eq!(s.state.preset, "Vocal");
+        run(&mut s, "profile.clear", json!({"key":"bt:headset"})).unwrap();
+        assert_eq!(s.profile(), None);
+        assert_eq!(store.load_profiles().unwrap().profiles.len(), 1);
+    }
+
+    #[test]
+    fn profile_does_not_replace_edits_or_apply_stale_route() {
+        let mut s = Session::load(tmp_store("profiles-safety"));
+        let a = output("node:speakers");
+        s.observe_output(Some(&output("id:37")), Route::Linked);
+        assert_eq!(
+            code(run(&mut s, "profile.assign", json!({"key":"id:37","preset":"Vocal"}))),
+            ErrorCode::Unavailable
+        );
+        s.observe_output(Some(&a), Route::DefaultFallback);
+        assert_eq!(
+            code(run(&mut s, "profile.assign", json!({"key":"node:speakers","preset":"missing"}))),
+            ErrorCode::NotFound
+        );
+        run(&mut s, "profile.assign", json!({"key":"node:speakers","preset":"Vocal"})).unwrap();
+        s.observe_output(Some(&a), Route::Linked);
+        s.observe_output(None, Route::Unknown);
+        assert!(!s.apply_pending_profile());
+        s.observe_output(Some(&a), Route::Linked);
+        run(&mut s, "preamp.set", json!({"db": -3})).unwrap();
+        assert!(!s.apply_pending_profile());
+        let edited = s.state.clone();
+        run(&mut s, "profile.assign", json!({"key":"node:speakers","preset":"Bright"})).unwrap();
+        s.observe_output(None, Route::Unknown);
+        s.observe_output(Some(&a), Route::Linked);
+        assert!(!s.apply_pending_profile());
+        assert_eq!(s.state, edited);
+    }
+
+    #[test]
+    fn imported_presets_have_unique_names_and_protected_references() {
+        let store = tmp_store("profiles-import");
+        let mut s = Session::load(store.clone());
+        let data = json!({"name":"Headset","text":"Preamp: -5 dB\nFilter 1: ON PK Fc 120 Hz Gain 4 dB Q 1.1"});
+        run(&mut s, "preset.import", data.clone()).unwrap();
+        assert_eq!(s.state.preset, "Headset");
+        assert!(!s.state.dirty);
+        assert_eq!(code(run(&mut s, "preset.import", data)), ErrorCode::Exists);
+        s.observe_output(Some(&output("node:usb")), Route::Linked);
+        run(&mut s, "profile.assign", json!({"key":"node:usb","preset":"Headset"})).unwrap();
+        assert_eq!(code(run(&mut s, "preset.delete", json!({"name":"headset"}))), ErrorCode::Locked);
+        assert_eq!(code(run(&mut s, "preset.rename", json!({"from":"headset","to":"other"}))), ErrorCode::Locked);
+        run(&mut s, "preamp.set", json!({"db": -7})).unwrap();
+        let edited = s.state.clone();
+        let text = serde_json::to_string(&edited.working).unwrap();
+        run(&mut s, "preset.import", json!({"name":"Copy","text":text})).unwrap();
+        assert_eq!(s.state, edited);
+        assert_eq!(Session::load(store).find("Copy").unwrap().preamp.db, -7.);
+    }
+
+    #[test]
+    fn partial_effect_updates_are_atomic() {
+        let mut s = Session::load(tmp_store("effects-change"));
+        run(&mut s, "effects.set", json!({"stereo":{"mono":true}, "compressor":{"on":true}})).unwrap();
+        run(&mut s, "effects.set", json!({"stereo":{"width":1.3}})).unwrap();
+        assert!(s.state.working.stereo.mono && s.state.working.compressor.on && s.state.dirty);
+        let before = s.state.clone();
+        for patch in [
+            json!({"compressor":{"ratio":21},"stereo":{"mono":false}}),
+            json!({"eq":{}}),
+            json!({"reverb":{"wet":-1}}),
+            json!({"spatial":{"mode":"virtual71"}}),
+            json!({"stereo":{"widh":0.5}}),
+        ] {
+            assert!(run(&mut s, "effects.set", patch).is_err());
+            assert_eq!(s.state, before);
+        }
+        s.flush();
+        assert_eq!(Session::load(s.store.clone()).state, before);
+    }
+
+    #[test]
+    fn bypass_is_released_by_owner_only_and_never_persisted() {
+        let mut s = Session::load(tmp_store("s-momentary"));
+        let hold = |v| Command::parse(&Request::new("t", "dsp.abMomentary", json!({"hold":v}))).unwrap();
+        s.handle_for(1, hold(true)).unwrap();
+        s.handle_for(2, hold(true)).unwrap();
+        s.release_hold(1);
+        assert!(s.desired().ab);
+        s.release_hold(2);
+        assert!(!s.ab() && !s.unsaved());
+        run(&mut s, "dsp.abHold", json!({"hold":true})).unwrap();
+        s.handle_for(1, hold(true)).unwrap();
+        s.handle_for(1, hold(false)).unwrap();
+        assert!(s.ab());
+        assert!(!Session::load(s.store.clone()).ab());
     }
 
     #[test]

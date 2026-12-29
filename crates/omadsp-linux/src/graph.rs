@@ -2,13 +2,13 @@
 //!
 //! omadspd writes the result to `$XDG_RUNTIME_DIR/omadsp/host.conf` and runs `pipewire -c` on it
 //! (ADR-2). The topology never changes at runtime (ADR-4): `<name>` (smart-filter sink) → `pre` →
-//! `eq` → `lim` → `<name>_out`. Live changes go through Props, so this file is only regenerated
+//! `eq` → optional `fx` → `lim` → `<name>_out`. Live changes go through Props, so this file is only regenerated
 //! when the host (re)starts, carrying the current values as the plugins' initial controls.
 
 use std::fmt::Write;
 
 use crate::controls::{self, EQ, EQ_BANDS, LIM, PRE, PRE_BANDS};
-use crate::model::Preset;
+use omadsp_core::model::Preset;
 
 /// First line of every file omadsp writes outside its repo (PROMPT §2).
 pub const MANAGED_HEADER: &str = "# Managed by omadsp — do not edit";
@@ -97,6 +97,10 @@ fn eq_node(out: &mut String, c: &controls::Controls, stage: &str, uri: &str, ban
 
 /// The host config for `p`.
 pub fn host_conf(p: &Preset, o: &Options) -> String {
+    render(p, o, crate::effects::available())
+}
+
+fn render(p: &Preset, o: &Options, effects: bool) -> String {
     let c = controls::controls(p);
     let mut s = String::new();
     s.push_str(MANAGED_HEADER);
@@ -129,6 +133,18 @@ context.modules = [
     s.push_str("        filter.graph = {\n          nodes = [\n");
     eq_node(&mut s, &c, PRE, LSP_EQ_X16, PRE_BANDS);
     eq_node(&mut s, &c, EQ, LSP_EQ_X32, EQ_BANDS);
+    if effects {
+        let _ = writeln!(
+            s,
+            "            {{ type = ladspa name = fx plugin = \"libomadsp_fx\" label = {}",
+            crate::effects::LABEL
+        );
+        s.push_str("              control = { \"enabled\" = 1");
+        for (key, value) in crate::effects::ports(p) {
+            let _ = write!(s, " {} = {value}", q(&key[3..]));
+        }
+        s.push_str(" } }\n");
+    }
     let _ = writeln!(s, "            {{ type = lv2 name = {LIM} plugin = {}", q(LSP_LIMITER));
     let _ = writeln!(
         s,
@@ -140,9 +156,16 @@ context.modules = [
           links = [
             { output = \"pre:out_l\" input = \"eq:in_l\" }
             { output = \"pre:out_r\" input = \"eq:in_r\" }
-            { output = \"eq:out_l\" input = \"lim:in_l\" }
-            { output = \"eq:out_r\" input = \"lim:in_r\" }
-          ]
+",
+    );
+    let stages: &[(&str, &str)] = if effects { &[("eq", "fx"), ("fx", "lim")] } else { &[("eq", "lim")] };
+    for (from, to) in stages {
+        for side in ['l', 'r'] {
+            let _ = writeln!(s, "            {{ output = \"{from}:out_{side}\" input = \"{to}:in_{side}\" }}");
+        }
+    }
+    s.push_str(
+        "          ]
           inputs  = [ \"pre:in_l\" \"pre:in_r\" ]
           outputs = [ \"lim:out_l\" \"lim:out_r\" ]
         }
@@ -172,6 +195,24 @@ mod tests {
     use super::*;
 
     #[test]
+    fn optional_effects_keep_the_limiter_last() {
+        let mut p = Preset::default();
+        p.stereo.width = 1.5;
+        let o = Options::default();
+        let plain = render(&p, &o, false);
+        assert!(!plain.contains("fx:"));
+        let active = render(&p, &o, true);
+        assert!(active.contains("plugin = \"libomadsp_fx\" label = omadsp_fx_v1"));
+        assert!(active.contains("\"width\" = 1.5"));
+        for side in ['l', 'r'] {
+            assert!(active.contains(&format!("\"eq:out_{side}\" input = \"fx:in_{side}\"")));
+            assert!(active.contains(&format!("\"fx:out_{side}\" input = \"lim:in_{side}\"")));
+            assert!(!active.contains(&format!("\"eq:out_{side}\" input = \"lim:in_{side}\"")));
+        }
+        assert!(active.contains("outputs = [ \"lim:out_l\" \"lim:out_r\" ]"));
+    }
+
+    #[test]
     fn header_and_names() {
         let o = Options { name: "omadsp_test".into(), target: Some("x\"y".into()), ..Options::default() };
         let t = host_conf(&Preset::default(), &o);
@@ -186,7 +227,7 @@ mod tests {
 
     #[test]
     fn every_managed_control_is_in_the_graph() {
-        let p = &crate::model::builtin_presets()[2];
+        let p = &omadsp_core::model::builtin_presets()[2];
         let t = host_conf(p, &Options::default());
         for (k, v) in controls::controls(p) {
             let (_, port) = k.split_once(':').unwrap();

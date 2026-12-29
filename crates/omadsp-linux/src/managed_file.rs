@@ -15,7 +15,7 @@ pub use crate::graph::MANAGED_HEADER as HASH_HEADER;
 
 /// The managed marker as a JSON member.
 pub const JSON_MARKER: &str = "\"//\": \"Managed by omadsp — do not edit\"";
-const JSON_MARKER_KEY: &str = "Managed by omadsp — do not edit";
+pub const JSON_MARKER_KEY: &str = "Managed by omadsp — do not edit";
 
 /// Whether `text` carries omadsp's marker: the exact first line, or a `"//"` member with the
 /// marker text near the top of a JSON object.
@@ -23,9 +23,9 @@ pub fn is_managed(text: &str) -> bool {
     if text.lines().next() == Some(HASH_HEADER) {
         return true;
     }
-    let head: String = text.chars().take(256).collect();
-    let t = head.trim_start();
-    t.starts_with('{') && head.contains("\"//\"") && head.contains(JSON_MARKER_KEY)
+    text.strip_prefix("{\n  ")
+        .and_then(|t| t.strip_prefix(JSON_MARKER))
+        .is_some_and(|s| s.starts_with(",\n") || s.starts_with("\n}"))
 }
 
 fn refuse(path: &Path, why: &str) -> io::Error {
@@ -62,9 +62,9 @@ pub fn write(path: &Path, contents: &str, mode: u32) -> io::Result<()> {
     }
     let name = path.file_name().ok_or_else(|| io::Error::new(io::ErrorKind::InvalidInput, "no file name"))?;
     let tmp = dir.join(format!(".{}.omadsp-tmp-{}", name.to_string_lossy(), std::process::id()));
-    let _ = fs::remove_file(&tmp);
+    // A collision belongs to someone else (or a previous process). Leave it intact.
+    let mut f = fs::OpenOptions::new().write(true).create_new(true).mode(mode).open(&tmp)?;
     let result = (|| {
-        let mut f = fs::OpenOptions::new().write(true).create_new(true).mode(mode).open(&tmp)?;
         f.write_all(contents.as_bytes())?;
         f.sync_all()?;
         // Re-check right before the rename: the target may have changed meanwhile.
@@ -108,12 +108,22 @@ mod tests {
     }
 
     #[test]
+    fn never_removes_an_existing_temp_file() {
+        let d = tmpdir("collision");
+        let tmp = d.join(format!(".new.conf.omadsp-tmp-{}", std::process::id()));
+        fs::write(&tmp, "other data").unwrap();
+        assert!(write(&d.join("new.conf"), HASH_HEADER, 0o600).is_err());
+        assert_eq!(fs::read_to_string(tmp).unwrap(), "other data");
+    }
+
+    #[test]
     fn markers() {
         assert!(is_managed(&format!("{HASH_HEADER}\nx = 1\n")));
         assert!(!is_managed(&format!("# hello\n{HASH_HEADER}\n")));
         assert!(is_managed(&json_with_marker(&serde_json::json!({"a": 1}))));
         assert!(is_managed(&json_with_marker(&serde_json::json!({}))));
         assert!(!is_managed("{ \"a\": 1 }"));
+        assert!(!is_managed(r#"{"//":"other","note":"Managed by omadsp — do not edit"}"#));
     }
 
     #[test]

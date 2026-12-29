@@ -1,0 +1,80 @@
+{
+  "enabled": true,
+  "ab": false,
+  "engine": "running",
+  "preset": "Warm V",
+  "dirty": false,
+  "presets": [
+    {
+      "name": "Flat",
+      "builtin": true,
+      "locked": true
+    },
+    {
+      "name": "Warm V",
+      "builtin": true,
+      "locked": true
+    }
+  ],
+  "device": {
+    "node": "test",
+    "description": "Studio Headphones",
+    "key": "test",
+    "rate": 48000
+  },
+  "preamp_db": -4.3,
+  "headroom_db": -4.3,
+  "overload": false,
+  "working": {
+    "name": "Warm V",
+    "schema": 1,
+    "eq": {
+      "bands": 10,
+      "mode": "graphic",
+      "range": [
+        31,
+        16000
+      ],
+      "gains": [
+        4,
+        3,
+        1.5,
+        0,
+        -2,
+        -1.5,
+        0,
+        2,
+        3,
+        2
+      ]
+    },
+    "parametric": [
+      {
+        "type": "peak",
+        "ch": "both",
+        "f": 1000,
+        "g": 2,
+        "q": 1,
+        "on": true
+      }
+    ],
+    "tone": {
+      "bass": {
+        "db": 1,
+        "f": 105
+      },
+      "treble": {
+        "db": 0.5,
+        "f": 8000
+      }
+    },
+    "preamp": {
+      "auto": true,
+      "db": 0
+    },
+    "limiter": {
+      "ceiling_dbtp": -1,
+      "release_ms": 10
+    }
+  }
+}

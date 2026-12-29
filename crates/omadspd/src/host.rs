@@ -13,9 +13,9 @@ use std::path::Path;
 use std::process::{Child, Command, ExitStatus, Stdio};
 use std::time::{Duration, Instant};
 
-use omadsp_core::graph::{Options, host_conf};
-use omadsp_core::managed_file;
 use omadsp_core::model::Preset;
+use omadsp_linux::graph::{Options, host_conf};
+use omadsp_linux::managed_file;
 
 pub const BACKOFF_MIN: Duration = Duration::from_millis(250);
 pub const BACKOFF_MAX: Duration = Duration::from_secs(5);
@@ -104,6 +104,11 @@ impl HostProcess {
         }
         let mut cmd = Command::new("pipewire");
         cmd.arg("-c").arg(conf);
+        // The LADSPA loader appends .so and searches this path. Limit the child
+        // to the verified package directory, without changing the user's session.
+        if let Some(dir) = omadsp_linux::effects::module_dir() {
+            cmd.env("LADSPA_PATH", dir);
+        }
         Self::spawn_cmd(cmd)
     }
 
