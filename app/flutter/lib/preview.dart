@@ -125,6 +125,9 @@ class PreviewStore {
     if (utf8.encode(contents).length > maxSize)
       throw const FormatException('Preset library too large.');
     if (contents == _last) return;
+    if (const bool.fromEnvironment('OMADSP_EFX')) {
+      folder.createSync(recursive: true);
+    }
     final temp = File('${path.path}.$pid.tmp')..createSync(exclusive: true);
     try {
       temp.writeAsStringSync(contents, flush: true);
@@ -300,8 +303,12 @@ class PreviewClient extends DspClient {
 
 PreviewClient windowsClient(List<String> args) {
   final test = args.contains('--self-test');
+  final local = Platform.environment['LOCALAPPDATA'];
+  final folder = const bool.fromEnvironment('OMADSP_EFX')
+      ? (local == null || local.isEmpty ? null : Directory('$local/OmaDSP/W3'))
+      : File(Platform.resolvedExecutable).parent;
   return PreviewClient(
-    store: test ? null : PreviewStore(File(Platform.resolvedExecutable).parent),
+    store: test || folder == null ? null : PreviewStore(folder),
     native: NativePreview(),
     selfTest: test,
   )..start();

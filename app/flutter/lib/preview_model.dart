@@ -1,6 +1,7 @@
 // Offline W2 control model. No I/O, device enumeration or audio playback.
 import 'dart:convert';
 import 'dart:math' as math;
+import 'dart:typed_data';
 
 part 'preview_filters.dart';
 
@@ -334,6 +335,34 @@ class PreviewModel {
     'profiles': _profiles,
     'working': state['working'],
   });
+
+  // Windows EFX v1. Compile all rates from the same working preset, without
+  // switching simulated outputs (which could recall unrelated profiles).
+  Uint8List endpointPacket() {
+    const rates = [44100, 48000, 96000];
+    const channelBytes = 34 * 5 * 8, stride = 24 + channelBytes * 2;
+    final data = ByteData(8 + rates.length * stride)
+      ..setUint32(0, 0x31414d4f, Endian.little)
+      ..setUint32(4, 1, Endian.little);
+    for (final (i, rate) in rates.indexed) {
+      final plan = _Plan(state['working'], rate);
+      final base = 8 + i * stride;
+      data
+        ..setUint32(base, rate, Endian.little)
+        ..setFloat64(base + 8, plan.gain, Endian.little);
+      for (final (side, chain) in [plan.left, plan.right].indexed) {
+        if (chain.length > 170 || chain.length % 5 != 0) {
+          throw const FormatException('Invalid filter count.');
+        }
+        data.setUint32(base + 16 + 4 * side, chain.length ~/ 5, Endian.little);
+        final offset = base + 24 + side * channelBytes;
+        for (final (index, value) in chain.indexed) {
+          data.setFloat64(offset + 8 * index, value, Endian.little);
+        }
+      }
+    }
+    return data.buffer.asUint8List();
+  }
 
   void _publish(_Json working, String key, bool enabled, bool ab) {
     final device = devices[key]!;

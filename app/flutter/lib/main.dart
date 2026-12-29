@@ -9,6 +9,7 @@ import 'client.dart';
 import 'plot.dart';
 import 'preview.dart';
 import 'preview_model.dart';
+import 'windows_output.dart';
 
 part 'quick.dart';
 part 'profiles.dart';

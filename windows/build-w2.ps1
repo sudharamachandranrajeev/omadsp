@@ -1,9 +1,13 @@
 # Run after prepare-w2.sh and W1 header preparation.
 [CmdletBinding()]
-param([string]$Tools=$env:OMADSP_LLVM_BIN)
+param([string]$Tools=$env:OMADSP_LLVM_BIN, [switch]$Efx)
 $ErrorActionPreference='Stop'
 $Tools = & "$PSScriptRoot\resolve-tools.ps1" -Tools $Tools
 $o=Join-Path (Split-Path $PSScriptRoot -Parent) 'target\w2'
+if ($Efx) {
+    $o=Join-Path (Split-Path $PSScriptRoot -Parent) 'target\w3'
+    if (!(Test-Path "$o\app.dill")) { throw 'Run prepare-w2.sh --efx first' }
+}
 $oldTemp=$env:TEMP
 $oldTmp=$env:TMP
 Push-Location $PSScriptRoot
@@ -22,6 +26,10 @@ try {
         if ($LASTEXITCODE) { throw "$name failed" }
     }
     Copy-Item "$o\oma_preview.dll" "$o\app\oma_preview.dll"
+    if ($Efx) {
+        & .\build-efx.ps1 -Tools $Tools
+        Copy-Item "$o\OmaDSP-Control.exe" "$o\app\OmaDSP-Control.exe"
+    }
     & "$Tools\clang++.exe" @flags -D_WIN32_WINNT=0x0A00 -DWINVER=0x0A00 -DUNICODE -D_UNICODE -municode -mwindows -isystem "$o\engine" runner.cpp "$o\engine\flutter_windows.dll.lib" -lshell32 -lgdi32 -lole32 -o "$o\app\OmaDSP.exe"
     if ($LASTEXITCODE) { throw 'Runner compilation failed' }
     & "$o\engine\gen_snapshot.exe" --deterministic --snapshot_kind=app-aot-elf "--elf=$o\app\data\app.so" --strip "$o\app.dill"

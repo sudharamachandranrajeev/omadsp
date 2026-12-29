@@ -5,6 +5,9 @@
 #include <cstring>
 #include <new>
 #include <cfloat>
+#ifdef OMADSP_EFX
+#include "efx.hpp"
+#endif
 
 namespace {
 std::atomic<long> objects{}, locks{};
@@ -78,6 +81,9 @@ struct Subscription {
 };
 
 class Endpoint final : public IAudioProcessingObject,
+#ifdef OMADSP_EFX
+                       public IAudioProcessingObjectNotifications,
+#endif
                        public IAudioProcessingObjectConfiguration,
                        public IAudioProcessingObjectRT,
                        public IAudioSystemEffects3 {
@@ -89,6 +95,22 @@ class Endpoint final : public IAudioProcessingObject,
     bool initialized{}, discovery{}, locked{}, lastOn{};
     UINT32 capacity{};
     Engine engine{};
+#ifdef OMADSP_EFX
+    oma::Settings settings;
+    bool configured{};
+    bool systemOn{true};
+    bool enhancements{};
+
+    void updateState() {
+        const bool next = configured && systemOn && enhancements;
+        if (enabled.exchange(next) != next) {
+            if (legacy.event)
+                SetEvent(legacy.event);
+            if (modern.event)
+                SetEvent(modern.event);
+        }
+    }
+#endif
 
     HRESULT supports(IAudioMediaType *other, IAudioMediaType *request, IAudioMediaType **result) {
         if (!result)
@@ -116,6 +138,36 @@ class Endpoint final : public IAudioProcessingObject,
 
   public:
     Endpoint() { ++objects; }
+#ifdef OMADSP_EFX
+    HRESULT STDMETHODCALLTYPE GetApoNotificationRegistrationInfo(APO_NOTIFICATION_DESCRIPTOR **out,
+                                                                 DWORD *count) override {
+        return settings.subscribe(out, count);
+    }
+    void STDMETHODCALLTYPE HandleNotification(APO_NOTIFICATION *notice) override {
+        if (!notice)
+            return;
+        if (notice->type == APO_NOTIFICATION_TYPE_ENDPOINT_PROPERTY_CHANGE) {
+            const auto &p = notice->audioEndpointPropertyChange;
+            if (p.propertyKey.fmtid == oma::disableFx.fmtid && p.propertyKey.pid == oma::disableFx.pid &&
+                settings.sameEndpoint(p.endpoint)) {
+                AcquireSRWLockExclusive(&control);
+                enhancements = oma::Settings::allowed(p.propertyStore);
+                updateState();
+                ReleaseSRWLockExclusive(&control);
+            }
+            return;
+        }
+        if (notice->type != APO_NOTIFICATION_TYPE_SYSTEM_EFFECTS_PROPERTY_CHANGE)
+            return;
+        const auto &change = notice->audioSystemEffectsPropertyChange;
+        if (!settings.matches(change))
+            return;
+        AcquireSRWLockExclusive(&control);
+        configured = settings.refresh(change.propertyStore);
+        updateState();
+        ReleaseSRWLockExclusive(&control);
+    }
+#endif
 #ifdef OMADSP_PREVIEW
     // Only the private, synchronous meter harness can replace its plan.
     // The W1 COM DLL has no runtime coefficient API.
@@ -148,6 +200,10 @@ class Endpoint final : public IAudioProcessingObject,
         *ptr = nullptr;
         if (id == IID_IUnknown || id == __uuidof(IAudioProcessingObject))
             *ptr = static_cast<IAudioProcessingObject *>(this);
+#ifdef OMADSP_EFX
+        else if (id == __uuidof(IAudioProcessingObjectNotifications))
+            *ptr = static_cast<IAudioProcessingObjectNotifications *>(this);
+#endif
         else if (id == __uuidof(IAudioProcessingObjectRT))
             *ptr = static_cast<IAudioProcessingObjectRT *>(this);
         else if (id == __uuidof(IAudioProcessingObjectConfiguration))
@@ -181,6 +237,15 @@ class Endpoint final : public IAudioProcessingObject,
                 std::memcpy(&only, data + offsetof(APOInitSystemEffects3, InitializeForDiscoveryOnly),
                             sizeof only);
             discovery = only != FALSE;
+#ifdef OMADSP_EFX
+            if (!discovery && size == sizeof(APOInitSystemEffects3)) {
+                APOInitSystemEffects3 init{};
+                std::memcpy(&init, data, sizeof init);
+                configured = settings.open(init.pDeviceCollection);
+                enhancements = settings.enhancements();
+                updateState();
+            }
+#endif
         }
         initialized = true;
         return S_OK;
@@ -195,7 +260,11 @@ class Endpoint final : public IAudioProcessingObject,
         *p = {};
         p->clsid = clsidOma;
         p->Flags = static_cast<APO_FLAG>(APO_FLAG_DEFAULT | APO_FLAG_INPLACE);
+#ifdef OMADSP_EFX
+        lstrcpyW(p->szFriendlyName, L"OmaDSP EFX");
+#else
         lstrcpyW(p->szFriendlyName, L"OmaDSP W1 endpoint prototype");
+#endif
         p->u32MajorVersion = 1;
         p->u32MinInputConnections = p->u32MaxInputConnections = 1;
         p->u32MinOutputConnections = p->u32MaxOutputConnections = 1;
@@ -257,7 +326,18 @@ class Endpoint final : public IAudioProcessingObject,
             return APOERR_INVALID_COEFFCOUNT;
         if (!VirtualLock(this, sizeof *this))
             return HRESULT_FROM_WIN32(GetLastError());
+#ifdef OMADSP_EFX
+        // The engine suspends notifications between unlock and relock.
+        AcquireSRWLockExclusive(&control);
+        configured = settings.reload();
+        enhancements = settings.enhancements();
+        updateState();
+        engine.plan.rate = plan->rate;
+        settings.consume(engine.plan, true);
+        ReleaseSRWLockExclusive(&control);
+#else
         engine.plan = *plan;
+#endif
         engine.reset();
         capacity = a.u32MaxFrameCount;
         locked = true;
@@ -302,19 +382,26 @@ class Endpoint final : public IAudioProcessingObject,
         }
         const auto *x = reinterpret_cast<const float *>(src.pBuffer);
         auto *y = reinterpret_cast<float *>(dst.pBuffer);
-        const bool on = enabled.load(std::memory_order_relaxed);
-        if (resetPending.exchange(false) || on != lastOn) {
+#ifdef OMADSP_EFX
+        const bool on = enabled.load();
+        if (settings.consume(engine.plan))
             engine.reset();
-            lastOn = on;
+        const bool active = on && engine.plan.gain >= 0;
+#else
+        const bool active = enabled.load(std::memory_order_relaxed);
+#endif
+        if (resetPending.exchange(false) || active != lastOn) {
+            engine.reset();
+            lastOn = active;
         }
         bool audible = false;
-        if (!on && !silent) {
+        if (!active && !silent) {
             if (bytes && x != y)
                 std::memcpy(y, x, bytes);
             audible = frames != 0;
         } else {
             for (UINT32 i = 0; i < frames * 2; ++i) {
-                y[i] = on ? engine.process(i % 2, silent ? 0.f : x[i]) : 0.f;
+                y[i] = active ? engine.process(i % 2, silent ? 0.f : x[i]) : 0.f;
                 audible |= y[i] != 0;
             }
         }
@@ -366,12 +453,17 @@ class Endpoint final : public IAudioProcessingObject,
             return E_INVALIDARG;
         AcquireSRWLockExclusive(&control);
         const bool on = state == AUDIO_SYSTEMEFFECT_STATE_ON;
+#ifdef OMADSP_EFX
+        systemOn = on;
+        updateState();
+#else
         if (enabled.exchange(on) != on) {
             if (legacy.event)
                 SetEvent(legacy.event);
             if (modern.event)
                 SetEvent(modern.event);
         }
+#endif
         ReleaseSRWLockExclusive(&control);
         return S_OK;
     }

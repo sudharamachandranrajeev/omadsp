@@ -1,0 +1,53 @@
+; One reviewed parent model and render topology. Never deploy against occupied FX keys.
+[Version]
+Signature = "$WINDOWS NT$"
+Class = Extension
+ClassGuid = {E2F84CE7-8EFA-411C-AA69-97454CA4CB57}
+ExtensionId = {92AEF011-0E58-458D-AD26-0DB5D1CB1A26}
+Provider = %Provider%
+DriverVer = 12/29/2026,1.0.0.0
+CatalogFile = OmaDSP-Extension.cat
+PnpLockDown = 1
+
+[Manufacturer]
+%Provider% = Models,NTamd64.10.0.1..22621
+
+[Models.NTamd64.10.0.1..22621]
+%Name% = Render,@PARENT@
+
+[Render.NT]
+
+[Render.NT.Components]
+AddComponent = OmaDspEfx,,Child
+
+[Child]
+ComponentIDs = @COMPONENT@
+Description = %Name%
+
+[Render.NT.Interfaces]
+AddInterface = %Audio%,%Reference%,Endpoint
+AddInterface = %Topology%,%Reference%,Endpoint
+
+[Endpoint]
+AddReg = Effects
+
+[Effects]
+; NOCLOBBER for all values. The CAPX User key starts empty.
+HKR,FX\0,%EndpointEffect%,0x00000002,%ClassId%
+HKR,FX\0,%StreamingModes%,0x00010002,%DefaultMode%
+HKR,FX\0\%Context%,%Association%,0x00000002,%RenderNode%
+HKR,FX\0\%Context%\User,,0x00000010
+
+[Strings]
+Provider = "OmaDSP"
+Name = "OmaDSP EFX"
+ClassId = "@CLSID@"
+Context = "{368FFF89-79FE-41D5-98B5-35938DC9ABDD}"
+Audio = "{6994AD04-93EF-11D0-A3CC-00A0C9223196}"
+Topology = "{DDA54A40-1E4C-11D1-A050-405705C10000}"
+Reference = "@REFERENCE@"
+RenderNode = "@NODE@"
+Association = "{D04E05A6-594B-4FB6-A80D-01AF5EED7D1D},0"
+EndpointEffect = "{D04E05A6-594B-4FB6-A80D-01AF5EED7D1D},7"
+StreamingModes = "{D3993A3F-99C2-4402-B5EC-A92A0367664B},7"
+DefaultMode = "{C18E2F7E-933D-4965-B7D1-1EEF228D2AF3}"

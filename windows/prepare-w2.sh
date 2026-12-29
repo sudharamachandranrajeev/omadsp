@@ -3,6 +3,15 @@
 set -euo pipefail
 root=$(cd "$(dirname "$0")/.." && pwd)
 out="$root/target/w2"
+defines=()
+if [[ ${1:-} == --efx ]]; then
+  out="$root/target/w3"
+  defines+=(--dart-define=OMADSP_EFX=true)
+  mkdir -p "$out"
+  if [[ ! -f "$out/engine.zip" && -f "$root/target/w2/engine.zip" ]]; then
+    cp "$root/target/w2/engine.zip" "$out/engine.zip"
+  fi
+fi
 flutter_root=$(dirname "$(dirname "$(readlink -f "$(command -v flutter)")")")
 engine=$(cat "$flutter_root/bin/cache/engine.stamp")
 test "$engine" = 9cd60c2018612c4602571f959abc20236181c996 || { echo "Flutter engine mismatch"; exit 1; }
@@ -23,7 +32,10 @@ cp -r "$root/app/flutter/"{lib,test,linux,pubspec.yaml,pubspec.lock,analysis_opt
 flutter pub get --offline --enforce-lockfile
 flutter analyze --no-pub
 flutter test --no-pub --reporter expanded | tee "$out/flutter-tests.log"
-flutter build bundle --no-pub --release --target-platform windows-x64
+if [[ ${1:-} == --efx ]]; then
+  flutter test --no-pub --reporter expanded "${defines[@]}" | tee "$out/efx-tests.log"
+fi
+flutter build bundle --no-pub --release --target-platform windows-x64 "${defines[@]}"
 kernels=(.dart_tool/flutter_build/*/app.dill)
 [[ ${#kernels[@]} == 1 && -f ${kernels[0]} ]]
 cp "${kernels[0]}" "$out/app.dill"

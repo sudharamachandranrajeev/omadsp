@@ -65,9 +65,13 @@ class _DeviceMenu extends StatelessWidget {
             ),
           ),
         const PopupMenuDivider(),
-        const PopupMenuItem(
+        const PopupMenuItem<String>(
           enabled: false,
-          child: Text('Physical outputs unavailable'),
+          child: Text(
+            hasWindowsControl
+                ? 'Use Windows output to apply EQ'
+                : 'Physical outputs unavailable',
+          ),
         ),
       ],
       child: Padding(
@@ -138,11 +142,23 @@ class _PreviewInfo extends StatelessWidget {
                     style: TextStyle(color: sky, fontWeight: FontWeight.w600),
                   ),
                   Text(
-                    'Test signals only. Your Windows sound stays unchanged.',
+                    hasWindowsControl
+                        ? 'Edits stay in preview until you apply them.'
+                        : 'Test signals only. Your Windows sound stays unchanged.',
                     style: sub,
                   ),
                 ],
               ),
+              if (hasWindowsControl)
+                TextButton.icon(
+                  icon: const Icon(Icons.speaker_outlined, size: 17),
+                  label: const Text('Windows output'),
+                  onPressed: () => showDialog<void>(
+                    context: context,
+                    barrierDismissible: false,
+                    builder: (_) => WindowsOutputDialog(model: c.model),
+                  ),
+                ),
               TextButton.icon(
                 icon: const Icon(Icons.monitor_heart_outlined, size: 17),
                 label: const Text('Diagnostics'),
@@ -220,8 +236,12 @@ void _diagnostics(BuildContext context, PreviewClient c) {
           'Profile': s['profile'] ?? 'None assigned',
           'Settings': c.storageIssue
               ? 'Session only'
+              : hasWindowsControl
+              ? 'Local app data · OmaDSP/W3'
               : 'Local preview file beside the app',
-          'Physical devices': 'WASAPI discovery disabled',
+          'Physical devices': hasWindowsControl
+              ? 'Choose Windows output to find devices'
+              : 'WASAPI discovery disabled',
           'Shared / exclusive / offload': 'Unavailable in isolated mode',
           'Windows sign-in': 'No automatic startup configured',
         };
@@ -234,7 +254,9 @@ void _diagnostics(BuildContext context, PreviewClient c) {
               crossAxisAlignment: CrossAxisAlignment.stretch,
               children: [
                 const Text(
-                  'OmaDSP  ·  Windows W2  ·  x64',
+                  hasWindowsControl
+                      ? 'OmaDSP  ·  Windows W3  ·  x64'
+                      : 'OmaDSP  ·  Windows W2  ·  x64',
                   style: TextStyle(color: sky),
                 ),
                 gap,

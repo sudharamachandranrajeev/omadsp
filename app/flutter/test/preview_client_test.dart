@@ -4,6 +4,7 @@ import 'package:flutter_test/flutter_test.dart';
 import 'package:material_ui/material_ui.dart';
 import 'package:omadsp_desktop/main.dart';
 import 'package:omadsp_desktop/preview.dart';
+import 'package:omadsp_desktop/windows_output.dart';
 
 import 'desktop_test.dart' show display;
 
@@ -89,7 +90,14 @@ void main() {
     await display(t, c);
     await t.tap(find.byTooltip('Switch simulated output'));
     await t.pumpAndSettle();
-    expect(find.text('Physical outputs unavailable'), findsOneWidget);
+    expect(
+      find.text(
+        hasWindowsControl
+            ? 'Use Windows output to apply EQ'
+            : 'Physical outputs unavailable',
+      ),
+      findsOneWidget,
+    );
     await t.tap(find.textContaining('96.0 kHz').last);
     await t.pumpAndSettle();
     expect(c.state!['device']['rate'], 96000);

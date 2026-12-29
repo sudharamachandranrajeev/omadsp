@@ -1,0 +1,62 @@
+; Unsigned developer input. Requires the reviewed x64 binary and a signed catalog.
+[Version]
+Signature = "$WINDOWS NT$"
+Class = AudioProcessingObject
+ClassGuid = {5989FCE8-9CD0-467D-8A6A-5419E31529D4}
+Provider = %Provider%
+DriverVer = 12/29/2026,1.0.0.0
+CatalogFile = OmaDSP-EFX.cat
+PnpLockDown = 1
+
+[Manufacturer]
+%Provider% = Models,NTamd64.10.0.1..22621
+
+[Models.NTamd64.10.0.1..22621]
+%Name% = Component,SWC\@COMPONENT@
+
+[Component.NT]
+CopyFiles = Payload
+AddReg = Registration
+
+[Component.NT.Services]
+AddService = ,2
+
+[DestinationDirs]
+Payload = 13
+
+[Payload]
+OmaDSP-EFX.dll
+
+[SourceDisksNames]
+1 = %Name%
+
+[SourceDisksFiles]
+OmaDSP-EFX.dll = 1
+
+[SignatureAttributes]
+OmaDSP-EFX.dll = AudioTrust
+
+[AudioTrust]
+PETrust = true
+
+[Registration]
+HKR,Classes\CLSID\%ClassId%,,,%Name%
+HKR,Classes\CLSID\%ClassId%\InProcServer32,,0x00020000,"%13%\OmaDSP-EFX.dll"
+HKR,Classes\CLSID\%ClassId%\InProcServer32,ThreadingModel,,"Both"
+HKR,AudioEngine\AudioProcessingObjects\%ClassId%,FriendlyName,,%Name%
+HKR,AudioEngine\AudioProcessingObjects\%ClassId%,Copyright,,""
+HKR,AudioEngine\AudioProcessingObjects\%ClassId%,MajorVersion,0x00010001,1
+HKR,AudioEngine\AudioProcessingObjects\%ClassId%,MinorVersion,0x00010001,0
+HKR,AudioEngine\AudioProcessingObjects\%ClassId%,Flags,0x00010001,0x0000000F
+HKR,AudioEngine\AudioProcessingObjects\%ClassId%,MinInputConnections,0x00010001,1
+HKR,AudioEngine\AudioProcessingObjects\%ClassId%,MaxInputConnections,0x00010001,1
+HKR,AudioEngine\AudioProcessingObjects\%ClassId%,MinOutputConnections,0x00010001,1
+HKR,AudioEngine\AudioProcessingObjects\%ClassId%,MaxOutputConnections,0x00010001,1
+HKR,AudioEngine\AudioProcessingObjects\%ClassId%,MaxInstances,0x00010001,0xFFFFFFFF
+HKR,AudioEngine\AudioProcessingObjects\%ClassId%,NumAPOInterfaces,0x00010001,1
+HKR,AudioEngine\AudioProcessingObjects\%ClassId%,APOInterface0,,"{FD7F2B29-24D0-4B5C-B177-592C39F9CA10}"
+
+[Strings]
+Provider = "OmaDSP"
+Name = "OmaDSP EFX"
+ClassId = "@CLSID@"

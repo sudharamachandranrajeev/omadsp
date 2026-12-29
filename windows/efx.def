@@ -1,0 +1,4 @@
+LIBRARY OmaDSP-EFX
+EXPORTS
+    DllGetClassObject
+    DllCanUnloadNow
