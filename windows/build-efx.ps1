@@ -15,8 +15,14 @@ try {
              '-O2','-fno-exceptions','-fno-rtti','-static','-Wl,--no-insert-timestamp','-Wl,--strip-all',
              '-Wl,--dynamicbase','-Wl,--nxcompat','-Wl,--high-entropy-va')
     $dll="$out\OmaDSP-EFX.dll"
-    & "$Tools\clang++.exe" @flags -nostdlib++ -shared -DOMADSP_EFX apo.cpp efx.def -lole32 -luuid -o $dll
+    # The default MinGW import routes memcpy through a private CRT contract.
+    # Select only the copy routine approved by the WDK x64 UniversalDDIs.
+    & "$Tools\llvm-dlltool.exe" -m i386:x86-64 -d driver/copy.def -l "$out\copy.lib"
+    if ($LASTEXITCODE) { throw 'EFX import library generation failed' }
+    & "$Tools\clang++.exe" @flags -nostdlib++ -shared -DOMADSP_EFX apo.cpp efx.def -lole32 -luuid "$out\copy.lib" -o $dll
     if ($LASTEXITCODE) { throw 'EFX compile failed' }
+    $imports=& "$Tools\llvm-readobj.exe" --coff-imports $dll
+    if ($LASTEXITCODE -or ($imports -match 'api-ms-win-crt-private-')) { throw 'Private CRT import in EFX' }
     $exports=& "$Tools\llvm-readobj.exe" --coff-exports $dll
     if ($LASTEXITCODE -or (($exports -match '^\s+Name:' | ForEach-Object { $_.Trim() }) -join ',') -ne
         'Name: DllCanUnloadNow,Name: DllGetClassObject') { throw 'Unexpected EFX exports' }

@@ -40,14 +40,67 @@ different key or a stale review. A mismatched extension could interrupt playback
 or defeat hardware protection. Recheck the actual driver state immediately before
 deployment and after any driver change. Stop on any discrepancy.
 
-## Remaining validation
+## Reproduce the unsigned validation build
+
+This path uses only the fictitious test model with vendor and device IDs FFFF.
+Never install the fixture or reuse its review fields for a real endpoint.
+There is no signing key or certificate in these packages. Keep generated files private.
+
+Start with the [W3 desktop build](../../docs/2026-12-29-w3-windows-integration.md).
+Rebuild the effect with `./windows/build-efx.ps1 -Tools $env:OMADSP_LLVM_BIN`.
+The effect uses a narrow import library for the supported memcpy entry point.
+Run all commands from the repository root with an unused staging directory.
+
+In Ubuntu WSL run
+
+```sh
+python3 -B -m unittest discover -s windows/driver -v
+mkdir -p target/w4/run
+python3 -B windows/driver/stage_fixture.py --dll target/w3/OmaDSP-EFX.dll --out target/w4/run/fixture
+python3 -B windows/driver/app_layout.py --app target/w3/app --out target/w4/run/layout
+```
+
+Use the official NuGet archives [Microsoft.Windows.WDK.x64 10.0.26100.6584](https://www.nuget.org/packages/Microsoft.Windows.WDK.x64/10.0.26100.6584)
+and [Microsoft.Windows.SDK.BuildTools 10.0.26100.9457](https://www.nuget.org/packages/Microsoft.Windows.SDK.BuildTools/10.0.26100.9457).
+The command below assumes the archives are saved under the indicated filenames.
+The script checks their NuGet SHA-512 digests and expands them locally.
+The standalone Inf2Cat executable used in this run had an internal Microsoft
+certificate chain that Windows could not validate. Package verification is separate
+from executable trust. No certificate store changes are required or performed.
+
+In PowerShell run
+
+```powershell
+./windows/driver/package.ps1 -WdkPackage target/w4/microsoft.windows.wdk.x64.nupkg -SdkPackage target/w4/microsoft.windows.sdk.buildtools.nupkg -Stage target/w4/run
+```
+
+The script runs InfVerif in Windows driver and WHQL modes, ApiValidator
+against the WDK x64 UniversalDDIs list, and Inf2Cat for Windows 11 22H2 and
+24H2 x64. MakeAppx packs and unpacks the development app. The publisher
+is a development placeholder. Use the entire pipeline in a trusted local
+directory. The recorded hashes detect accidental damage and do not
+authenticate files against someone who can replace both data and hashes.
+
+Finish in Ubuntu WSL
+
+```sh
+python3 -B windows/driver/finish.py --stage target/w4/run --build target/w3
+cd target/w4/run/result
+sha256sum -c SHA256SUMS
+```
+
+Only use a result after both commands pass. The ZIP contains the synthetic
+component and extension packages. The companion MSIX includes the studio,
+helper, runtime, licenses and icons. Neither output is ready for installation.
+
+## Remaining validation on a reviewed hardware target
 
 1. In a separately authorized Windows driver environment, check both packages with
    WDK InfVerif and Inf2Cat. Confirm the protected audio signing requirements and
    run the relevant HLK tests. Keep Windows signature enforcement enabled.
 2. For the hardware support app, supply a verified publisher identity in
-   `AppxManifest.xml.in`, the three referenced PNG assets, the studio and its runtime
-   files and the adjacent console helper. Validate the resulting AppxManifest.xml
+   place of the development publisher and update the reviewed template checks.
+   Validate the resulting AppxManifest.xml
    with the Windows packaging tools. The restricted capability requires review.
 3. On an approved disposable target, verify engine loading, settings persistence,
    bypass and removal. Compare original effects, enhancement settings, audio

@@ -34,9 +34,9 @@ OmaDSP-EFX.dll
 OmaDSP-EFX.dll = 1
 
 [SignatureAttributes]
-OmaDSP-EFX.dll = AudioTrust
+OmaDSP-EFX.dll = SignatureAttributes.PETrust
 
-[AudioTrust]
+[SignatureAttributes.PETrust]
 PETrust = true
 
 [Registration]
